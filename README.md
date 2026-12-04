@@ -64,7 +64,7 @@
 ### Prerequisites
 - JDK 21 (Temurin)
 - Gradle 9.3.1 (matches `gradle/wrapper/gradle-wrapper.properties`)
-- Android SDK Platform 36, Build Tools 36.0.0, **NDK `27.3.13750724`**, **CMake `3.31.6`**
+- Android SDK Platform 36, Build Tools 36.0.0, **NDK `27.3.13750724`**, **CMake `3.22.1+`**
 
 ### Local Build
 ```bash

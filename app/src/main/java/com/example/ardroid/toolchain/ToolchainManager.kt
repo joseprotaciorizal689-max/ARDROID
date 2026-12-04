@@ -517,7 +517,7 @@ class ToolchainManager(
                     id = "subprocess_compile",
                     title = "2. Child Process AVR HEX & RP2040 UF2 Compilation",
                     passed = c2Ok,
-                    summary = if (c2Ok) "AVR ${hexInspect?.dataBytes ?: 0}B HEX + RP2040 ${uf2Inspect?.blockCount ?: 0} UF2 blocks" else "Compilation failed",
+                    summary = if (c2Ok) "AVR ${hexInspect.dataBytes}B HEX + RP2040 ${uf2Inspect.blockCount} UF2 blocks" else "Compilation failed",
                     detail = c2Detail,
                 )
             )
@@ -935,7 +935,7 @@ class ToolchainManager(
             if (elfIncompatible || (execProbe != null && !execProbe.execveSucceeded) || linkerFailure) {
                 val diag = when {
                     execProbe != null && !execProbe.execveSucceeded -> execProbe.errorReason
-                    linkerFailure && execProbe != null -> execProbe.output.lineSequence().firstOrNull().orEmpty()
+                    linkerFailure -> execProbe.output.lineSequence().firstOrNull().orEmpty()
                     else -> "Non-Android ELF / ABI mismatch (${elfSummary})"
                 }
                 return tc.copy(

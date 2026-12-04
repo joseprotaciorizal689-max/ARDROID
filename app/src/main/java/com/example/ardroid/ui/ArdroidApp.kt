@@ -16,11 +16,11 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.LibraryBooks
 import androidx.compose.material.icons.filled.BuildCircle
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.LibraryBooks
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Terminal
@@ -139,7 +139,7 @@ fun ArdroidApp(
             NavItemSpec(ProjectsRoute, "Projects", Icons.Default.Folder, "nav_projects"),
             NavItemSpec(EditorRoute, "Editor", Icons.Default.Code, "nav_editor"),
             NavItemSpec(BoardsRoute, "Boards", Icons.Default.Memory, "nav_boards"),
-            NavItemSpec(LibrariesRoute, "Libraries", Icons.Default.LibraryBooks, "nav_libraries"),
+            NavItemSpec(LibrariesRoute, "Libraries", Icons.AutoMirrored.Filled.LibraryBooks, "nav_libraries"),
             NavItemSpec(ToolchainsRoute, "Toolchains", Icons.Default.BuildCircle, "nav_toolchains"),
             NavItemSpec(SerialRoute, "Serial", Icons.Default.Terminal, "nav_serial"),
             NavItemSpec(SettingsRoute, "Settings", Icons.Default.Settings, "nav_settings"),

@@ -1,5 +1,6 @@
 package com.example.ardroid.compiler
 
+import android.os.Build
 import com.example.ardroid.boardmanager.BoardRepository
 import com.example.ardroid.boardmanager.BoardsTxtParser
 import com.example.ardroid.core.model.BoardSpec
@@ -39,7 +40,13 @@ class CompilerEngine(
 
     fun cancelCurrentBuild() {
         activeProcess.getAndSet(null)?.let { proc ->
-            runCatching { proc.destroyForcibly() }
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    proc.destroyForcibly()
+                } else {
+                    proc.destroy()
+                }
+            }
         }
     }
 

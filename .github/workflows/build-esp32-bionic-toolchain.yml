@@ -19,7 +19,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Canadian-Cross host build dependencies
         run: |
@@ -97,7 +97,7 @@ jobs:
           tar -cJf /tmp/ardroid-xtensa-esp-elf-android-arm64.tar.xz -C /tmp/ctng-build/builds xtensa-esp-elf
 
       - name: Upload Bionic Toolchain Archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: xtensa-esp-elf-aarch64-linux-android
           path: /tmp/ardroid-xtensa-esp-elf-android-arm64.tar.xz

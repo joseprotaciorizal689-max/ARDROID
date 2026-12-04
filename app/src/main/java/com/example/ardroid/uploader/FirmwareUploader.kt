@@ -103,7 +103,6 @@ class FirmwareUploader(
         return@withContext when (board.family) {
             PlatformFamily.ARDUINO_AVR -> uploadAvr(board, artifactFile, deviceId, ::emit)
             PlatformFamily.ESP32 -> uploadEsp32Slip(board, artifactFile, deviceId, ::emit)
-            else -> UploadResult(false, "Unsupported upload family", log.toString())
         }
     }
 
