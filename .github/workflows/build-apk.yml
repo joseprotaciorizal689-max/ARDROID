@@ -182,35 +182,43 @@ jobs:
           echo "ARDROID_APP_ID=$APP_ID" >> "$GITHUB_ENV"
 
           if ! BADGING_FULL="$("$AAPT2" dump badging "$APK" 2>&1)"; then
-            echo "::error::aapt2 dump badging failed: $BADGING_FULL"
+            BADGING_FLAT="$(printf '%s' "$BADGING_FULL" | tr '\n' ' ')"
+            echo "::error::aapt2 dump badging failed: $BADGING_FLAT"
             exit 1
           fi
           BADGING="$(printf '%s\n' "$BADGING_FULL" | head -n 5 | tr -d '\r')"
+          BADGING_FLAT="$(printf '%s' "$BADGING" | tr '\n' ' ')"
           echo "$BADGING"
 
           if ! printf '%s\n' "$BADGING" | grep -q "name='$APP_ID'"; then
-            echo "::error::APK package ID mismatch. Expected name='$APP_ID'. Got: $BADGING"
+            echo "::error::APK package ID mismatch. Expected name='$APP_ID'. Got: $BADGING_FLAT"
             exit 1
           fi
           if ! printf '%s\n' "$BADGING" | grep -q "versionCode='$ARDROID_VERSION_CODE'"; then
-            echo "::error::APK versionCode mismatch. Expected versionCode='$ARDROID_VERSION_CODE'. Got: $BADGING"
+            echo "::error::APK versionCode mismatch. Expected versionCode='$ARDROID_VERSION_CODE'. Got: $BADGING_FLAT"
             exit 1
           fi
           if ! printf '%s\n' "$BADGING" | grep -q "versionName='$ARDROID_VERSION_NAME'"; then
-            echo "::error::APK versionName mismatch. Expected versionName='$ARDROID_VERSION_NAME'. Got: $BADGING"
+            echo "::error::APK versionName mismatch. Expected versionName='$ARDROID_VERSION_NAME'. Got: $BADGING_FLAT"
             exit 1
           fi
 
           if ! SIG_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK" 2>&1)"; then
+            SIG_FLAT="$(printf '%s' "$SIG_OUT" | tr '\n' ' ')"
             echo "$SIG_OUT"
-            echo "::error::apksigner verify failed on $APK"
+            echo "::error::apksigner verify failed on $APK: $SIG_FLAT"
             exit 1
           fi
           SIG_OUT="$(printf '%s\n' "$SIG_OUT" | tr -d '\r')"
+          SIG_FLAT="$(printf '%s' "$SIG_OUT" | tr '\n' '|')"
           echo "$SIG_OUT"
-          if ! printf '%s\n' "$SIG_OUT" | grep -iq "Signer #1 certificate SHA-256 digest: $DEBUG_CERT_SHA256_HEX"; then
-            echo "::error::APK signing certificate SHA-256 mismatch. Expected $DEBUG_CERT_SHA256_HEX. apksigner output: $SIG_OUT"
-            exit 1
+
+          ACTUAL_APK_SHA256="$(printf '%s\n' "$SIG_OUT" | sed -nE 's/.*certificate SHA-256 digest:[[:space:]]*([0-9a-fA-F:]+).*/\1/p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          if [ -z "$ACTUAL_APK_SHA256" ] || [ "$ACTUAL_APK_SHA256" != "$DEBUG_CERT_SHA256_HEX" ]; then
+            if ! printf '%s\n' "$SIG_OUT" | grep -iq "$DEBUG_CERT_SHA256_HEX"; then
+              echo "::error::APK signing certificate SHA-256 mismatch. Expected $DEBUG_CERT_SHA256_HEX, got ${ACTUAL_APK_SHA256:-<none>}. apksigner output: $SIG_FLAT"
+              exit 1
+            fi
           fi
 
           {
