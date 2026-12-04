@@ -55,6 +55,7 @@ jobs:
               -keypass android \
               -keyalg RSA \
               -keysize 2048 \
+              -sigalg SHA256withRSA \
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
             KEYSTORE_SOURCE="Ephemeral CI-generated debug keystore"
@@ -166,8 +167,8 @@ jobs:
             exit 1
           fi
           SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          AAPT2="$(find "$SDK_DIR/build-tools" -maxdepth 2 -type f -name aapt2 | sort -V | tail -n 1)"
-          APKSIGNER="$(find "$SDK_DIR/build-tools" -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1)"
+          AAPT2="$(find "$SDK_DIR/build-tools" -maxdepth 2 \( -type f -o -type l \) -name aapt2 | sort -V | tail -n 1)"
+          APKSIGNER="$(find "$SDK_DIR/build-tools" -maxdepth 2 \( -type f -o -type l \) -name apksigner | sort -V | tail -n 1)"
           if [ -z "$AAPT2" ] || [ -z "$APKSIGNER" ]; then
             echo "::error::aapt2 or apksigner not found under $SDK_DIR/build-tools"
             exit 1
@@ -180,15 +181,37 @@ jobs:
           fi
           echo "ARDROID_APP_ID=$APP_ID" >> "$GITHUB_ENV"
 
-          BADGING="$("$AAPT2" dump badging "$APK" | head -n 5)"
+          if ! BADGING_FULL="$("$AAPT2" dump badging "$APK" 2>&1)"; then
+            echo "::error::aapt2 dump badging failed: $BADGING_FULL"
+            exit 1
+          fi
+          BADGING="$(printf '%s\n' "$BADGING_FULL" | head -n 5 | tr -d '\r')"
           echo "$BADGING"
-          echo "$BADGING" | grep -q "name='$APP_ID'"
-          echo "$BADGING" | grep -q "versionCode='$ARDROID_VERSION_CODE'"
-          echo "$BADGING" | grep -q "versionName='$ARDROID_VERSION_NAME'"
 
-          SIG_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK")"
+          if ! printf '%s\n' "$BADGING" | grep -q "name='$APP_ID'"; then
+            echo "::error::APK package ID mismatch. Expected name='$APP_ID'. Got: $BADGING"
+            exit 1
+          fi
+          if ! printf '%s\n' "$BADGING" | grep -q "versionCode='$ARDROID_VERSION_CODE'"; then
+            echo "::error::APK versionCode mismatch. Expected versionCode='$ARDROID_VERSION_CODE'. Got: $BADGING"
+            exit 1
+          fi
+          if ! printf '%s\n' "$BADGING" | grep -q "versionName='$ARDROID_VERSION_NAME'"; then
+            echo "::error::APK versionName mismatch. Expected versionName='$ARDROID_VERSION_NAME'. Got: $BADGING"
+            exit 1
+          fi
+
+          if ! SIG_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK" 2>&1)"; then
+            echo "$SIG_OUT"
+            echo "::error::apksigner verify failed on $APK"
+            exit 1
+          fi
+          SIG_OUT="$(printf '%s\n' "$SIG_OUT" | tr -d '\r')"
           echo "$SIG_OUT"
-          echo "$SIG_OUT" | grep -q "Signer #1 certificate SHA-256 digest: $DEBUG_CERT_SHA256_HEX"
+          if ! printf '%s\n' "$SIG_OUT" | grep -iq "Signer #1 certificate SHA-256 digest: $DEBUG_CERT_SHA256_HEX"; then
+            echo "::error::APK signing certificate SHA-256 mismatch. Expected $DEBUG_CERT_SHA256_HEX. apksigner output: $SIG_OUT"
+            exit 1
+          fi
 
           {
             echo "## ARDROID Debug APK Verified"
@@ -200,7 +223,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report build failure tail to summary
-        if: failure()
+        if: failure() && steps.build.outcome == 'failure'
         run: |
           echo "## ARDROID Debug APK Build Failed" >> "$GITHUB_STEP_SUMMARY"
           echo "Last 80 lines of build.log:" >> "$GITHUB_STEP_SUMMARY"
