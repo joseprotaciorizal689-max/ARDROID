@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<usb-device-filter>
+    <!-- Arduino LLC / Arduino.org (Uno R3, Mega 2560, Leonardo, Micro, Due, R4) -->
+    <usb-device vendor-id="9025" />
+    <usb-device vendor-id="10755" />
+    <!-- Espressif Systems Native USB / JTAG (ESP32-S2, S3, C3, C6) -->
+    <usb-device vendor-id="12346" />
+    <!-- Silicon Labs CP210x (ESP32 DevKit, NodeMCU) -->
+    <usb-device vendor-id="4292" />
+    <!-- QinHeng Electronics CH340 / CH341 / CH9102 -->
+    <usb-device vendor-id="6790" />
+    <!-- FTDI FT232R / FT2232 -->
+    <usb-device vendor-id="1027" />
+    <!-- Prolific PL2303 -->
+    <usb-device vendor-id="1659" />
+    <!-- Raspberry Pi RP2040 / RP2350 (Pico, Pico W, Pico 2, BOOTSEL & CDC) -->
+    <usb-device vendor-id="11914" />
+</usb-device-filter>

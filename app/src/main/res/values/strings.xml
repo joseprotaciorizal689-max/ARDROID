@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">ARDROID</string>
+    <string name="nav_projects">Projects</string>
+    <string name="nav_editor">Editor</string>
+    <string name="nav_boards">Boards</string>
+    <string name="nav_libraries">Libraries</string>
+    <string name="nav_toolchains">Toolchains</string>
+    <string name="nav_serial">Serial</string>
+    <string name="nav_settings">Settings</string>
+    <string name="offline_banner">Offline Mode — Local editing, cached indexes &amp; installed packages available</string>
+</resources>

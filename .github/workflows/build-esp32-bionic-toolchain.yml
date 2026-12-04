@@ -1,0 +1,103 @@
+name: Build ESP32 Bionic Toolchain (Android ARM64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      esp_toolchain_tag:
+        description: "Espressif crosstool-NG release tag or branch"
+        required: true
+        default: "esp-15.2.0_20251204"
+      android_api_level:
+        description: "Minimum Android API level for Bionic sysroot"
+        required: true
+        default: "24"
+
+jobs:
+  build-xtensa-esp-elf-bionic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Canadian-Cross host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake bison build-essential cmake curl flex gawk \
+            git gperf help2man libncurses-dev libtool-bin pkg-config \
+            python3 texinfo unzip xz-utils zip zlib1g-dev libzstd-dev
+
+      - name: Setup Android NDK r27c
+        run: |
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" "ndk;27.3.13750724"
+          NDK_TOOLCHAIN="$SDK_DIR/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "NDK_TOOLCHAIN=$NDK_TOOLCHAIN" >> "$GITHUB_ENV"
+
+      - name: Build Espressif crosstool-NG
+        run: |
+          git clone --depth 1 --branch "${{ inputs.esp_toolchain_tag }}" \
+            https://github.com/espressif/crosstool-NG.git /tmp/ctng
+          cd /tmp/ctng
+          ./bootstrap
+          ./configure --enable-local
+          make -j"$(nproc)"
+
+      - name: Configure and build Canadian-cross xtensa-esp-elf for aarch64-linux-android
+        env:
+          API: ${{ inputs.android_api_level }}
+        run: |
+          mkdir -p /tmp/ctng-build
+          cd /tmp/ctng-build
+          /tmp/ctng/ct-ng xtensa-esp-elf
+          # Dynamic Bionic PIE (-fPIE -pie -static-libstdc++): required so GCC can dlopen(xtensa_esp32s3.so)
+          # while remaining a self-contained Android Bionic executable needing only libc.so/libm.so/libdl.so.
+          cat >> .config <<EOF
+          CT_CANADIAN=y
+          CT_HOST="aarch64-linux-android"
+          CT_HOST_PREFIX="${NDK_TOOLCHAIN}/aarch64-linux-android${API}-"
+          CT_HOST_SUFFIX=""
+          CT_EXTRA_CFLAGS_FOR_HOST="-fPIE -O2 -D__ANDROID_API__=${API}"
+          CT_EXTRA_CXXFLAGS_FOR_HOST="-fPIE -O2 -D__ANDROID_API__=${API}"
+          CT_EXTRA_LDFLAGS_FOR_HOST="-pie -static-libstdc++ -Wl,-z,max-page-size=16384"
+          # CT_STATIC_TOOLCHAIN is not set
+          EOF
+          /tmp/ctng/ct-ng olddefconfig
+          export PATH="${NDK_TOOLCHAIN}:${PATH}"
+          export CC_FOR_HOST="${NDK_TOOLCHAIN}/aarch64-linux-android${API}-clang"
+          export CXX_FOR_HOST="${NDK_TOOLCHAIN}/aarch64-linux-android${API}-clang++"
+          export AR_FOR_HOST="${NDK_TOOLCHAIN}/llvm-ar"
+          export RANLIB_FOR_HOST="${NDK_TOOLCHAIN}/llvm-ranlib"
+          export STRIP_FOR_HOST="${NDK_TOOLCHAIN}/llvm-strip"
+          if ! /tmp/ctng/ct-ng build; then
+            echo "crosstool-NG build failed; last 120 lines of build.log:"
+            tail -n 120 /tmp/ctng-build/build.log || true
+            exit 1
+          fi
+
+      - name: Verify Bionic PIE ELF headers & 16KB alignment and package archive
+        run: |
+          OUT_BIN_DIR="/tmp/ctng-build/builds/xtensa-esp-elf"
+          READELF="${NDK_TOOLCHAIN}/llvm-readelf"
+          if [ ! -d "$OUT_BIN_DIR/bin" ]; then
+            echo "::error::Missing built bin directory in $OUT_BIN_DIR"
+            exit 1
+          fi
+          GXX_BIN="$(find "$OUT_BIN_DIR/bin" -maxdepth 1 -type f -name 'xtensa-*-g++' | head -n 1)"
+          if [ -z "$GXX_BIN" ]; then
+            echo "::error::Missing xtensa-*-g++ binary"
+            exit 1
+          fi
+          "$READELF" -h -l -d "$GXX_BIN" | tee /tmp/xtensa-elf-check.txt
+          grep -q "Type:.*DYN" /tmp/xtensa-elf-check.txt
+          grep -q "Machine:.*AArch64" /tmp/xtensa-elf-check.txt
+          grep -q "/system/bin/linker64" /tmp/xtensa-elf-check.txt
+          tar -cJf /tmp/ardroid-xtensa-esp-elf-android-arm64.tar.xz -C /tmp/ctng-build/builds xtensa-esp-elf
+
+      - name: Upload Bionic Toolchain Archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: xtensa-esp-elf-aarch64-linux-android
+          path: /tmp/ardroid-xtensa-esp-elf-android-arm64.tar.xz

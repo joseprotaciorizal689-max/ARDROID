@@ -1,0 +1,8 @@
+{
+  "name": "Ardroid",
+  "description": "A powerful native Android IDE for compiling and uploading firmware to Arduino, ESP32, and Raspberry Pi Pico boards.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
