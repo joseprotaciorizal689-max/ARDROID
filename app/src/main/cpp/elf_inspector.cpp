@@ -96,9 +96,12 @@ ElfInspectionResult inspectElfBinary(const std::string& filePath) {
 
     bool isAndroidLinker = res.interpreter.find("/system/bin/linker") != std::string::npos;
     bool isArm64 = res.machine == 0xB7;
+    bool is64BitTarget = isArm64 || res.machine == 0x3E;
     bool isPieOrShared = (eType == 3 /* ET_DYN */);
+    bool hasValidPageAlign = !is64BitTarget || maxLoadAlign == 0 || maxLoadAlign >= 16384;
     res.isBionicCompatible = (isArm64 || res.machine == 0x3E || res.machine == 0x28) &&
                              isPieOrShared &&
+                             hasValidPageAlign &&
                              (isAndroidLinker || res.interpreter.empty());
 
     std::string archName = "unknown";

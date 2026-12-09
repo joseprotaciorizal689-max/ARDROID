@@ -915,4 +915,35 @@ class ArdroidPureUnitTest {
         )
         assertEquals("", proj.customBuildFlags)
     }
+
+    @Test
+    fun `bionic jniLibs directory strictly shadows legacy desktop binaries in filesDir`() {
+        val tempRoot = Files.createTempDirectory("ardroid_precedence_test").toFile()
+        try {
+            val nativeLibDir = File(tempRoot, "nativeLibraryDir").apply { mkdirs() }
+            val filesToolDir = File(tempRoot, "filesToolchains/esp32_xtensa-esp32s3-elf-gcc/bin").apply { mkdirs() }
+
+            val bionicGpp = File(nativeLibDir, "libxtensa_esp_elf_gpp.so").apply {
+                writeBytes(byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()))
+            }
+            File(filesToolDir, "xtensa-esp32s3-elf-g++").apply {
+                writeBytes(byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()))
+            }
+
+            // Even when xtensa-esp32s3-elf-g++ is listed before xtensa-esp-elf-g++,
+            // nativeLibraryDir (dir[0]) must win over filesToolDir (dir[1])
+            val resolved = ToolchainManager.findFirstExecutableInOrder(
+                candidates = listOf("xtensa-esp32s3-elf-g++", "xtensa-esp-elf-g++", "xtensa-esp32-elf-g++"),
+                searchDirs = listOf(nativeLibDir, filesToolDir.parentFile!!),
+            )
+            assertNotNull(resolved)
+            assertEquals(bionicGpp.canonicalFile, resolved!!.canonicalFile)
+
+            assertEquals("esp32:xtensa-esp32-elf-gcc", ToolchainManager.canonicalIdFor("esp32:xtensa-esp32s3-elf-gcc"))
+            assertEquals("esp32:xtensa-esp32-elf-gcc", ToolchainManager.canonicalIdFor("esp32:esp-x32"))
+            assertEquals("esp32:riscv32-esp-elf-gcc", ToolchainManager.canonicalIdFor("esp32:esp-rv32"))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }

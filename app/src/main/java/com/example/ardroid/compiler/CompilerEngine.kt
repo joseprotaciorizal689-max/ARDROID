@@ -1038,6 +1038,25 @@ class CompilerEngine(
             ToolchainManager.isJniPackagedBinary(compilerExec) &&
             stageCc1Plus != null && stageAs != null && stageLd != null
 
+        if (!hasStandardDriverLayout && ToolchainManager.isJniPackagedBinary(compilerExec) && !useDirectStages) {
+            val missingStages = buildList {
+                if (stageCc1Plus == null) add("cc1plus (lib*_cc1plus.so)")
+                if (stageAs == null) add("as (lib*_as.so)")
+                if (stageLd == null) add("ld (lib*_ld.so)")
+            }
+            emit("[ERROR] Bionic jniLibs compiler '${compilerExec.name}' is missing required internal stages: ${missingStages.joinToString(", ")}")
+            diagnostics.add(
+                DiagnosticItem(
+                    file = project.activeFileRelativePath,
+                    line = 1,
+                    column = 1,
+                    severity = DiagnosticSeverity.ERROR,
+                    message = "Missing Bionic compiler stage(s): ${missingStages.joinToString(", ")}",
+                )
+            )
+            return false
+        }
+
         val isRiscV = mcu.contains("c3") || mcu.contains("c6") || mcu.contains("c2") ||
             mcu.contains("h2") || mcu.contains("c5") || mcu.contains("p4")
         val targetTriples = if (isRiscV) {
@@ -1060,7 +1079,7 @@ class CompilerEngine(
             emit("[STAGE] Direct Bionic stage pipeline active: ${stageCc1Plus.name} -> ${stageAs.name} -> ${stageLd.name}")
             if (targetSysroot == null) {
                 emit("[ERROR] Missing target C++/Newlib sysroot headers & CRT libraries for ${targetTriples.first()}.")
-                emit("[ACTION] Download/extract '${targetTriples.first()}-sysroot' into app toolchains or set Custom Toolchain Path in Settings.")
+                emit("[ACTION] Tap 'Download Bionic Sysroot' in Toolchains tab or set Custom Toolchain Path in Settings.")
                 diagnostics.add(
                     DiagnosticItem(
                         file = project.activeFileRelativePath,

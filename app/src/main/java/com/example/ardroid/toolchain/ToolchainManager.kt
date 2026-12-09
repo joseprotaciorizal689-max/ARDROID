@@ -2,6 +2,7 @@ package com.example.ardroid.toolchain
 
 import android.content.Context
 import android.os.Build
+import com.example.ardroid.boardmanager.PackageIndexParser
 import com.example.ardroid.core.model.ToolchainInfo
 import com.example.ardroid.core.model.ToolchainStatus
 import com.example.ardroid.core.nativebridge.ElfInspection
@@ -97,7 +98,7 @@ class ToolchainManager(
 
         val discovered = linkedMapOf<String, String>()
         for (tool in knownBinaries) {
-            val found = findExecutableBinary(tool, searchDirs)
+            val found = findFirstExecutableInOrder(listOf(tool), searchDirs)
             if (found != null) {
                 discovered[tool] = found.absolutePath
             }
@@ -129,15 +130,32 @@ class ToolchainManager(
                     sha256 = rawTool.sha256.ifBlank { base.sha256 },
                     sizeBytes = if (rawTool.sizeBytes > 0L) rawTool.sizeBytes else base.sizeBytes,
                     binaries = (rawTool.binaries + base.binaries).distinct(),
+                    isDesktopGlibcArchive = rawTool.isDesktopGlibcArchive || base.isDesktopGlibcArchive,
+                    bionicSysrootUrl = rawTool.bionicSysrootUrl.ifBlank { base.bionicSysrootUrl },
+                    bionicSysrootSha256 = rawTool.bionicSysrootSha256.ifBlank { base.bionicSysrootSha256 },
                 )
             } else {
                 rawTool.copy(id = cid)
             }
         }
 
+        val sysrootCandidates = buildList {
+            if (customToolchainDir.isNotBlank()) add(File(customToolchainDir))
+            storage.toolchainsDir.listFiles()?.filter { it.isDirectory }?.forEach { add(it) }
+            storage.packagesDir.listFiles()?.filter { it.isDirectory }?.forEach { add(it) }
+        }.distinct()
+
         val evaluated = catalog.values.map { tc ->
             val inst = installedEntities[tc.id]
             val isChipSdkLibs = tc.name.endsWith("-libs", ignoreCase = true) || tc.id.endsWith("-libs", ignoreCase = true)
+            val sysrootTriples = when (tc.id) {
+                "esp32:xtensa-esp32-elf-gcc" -> listOf("xtensa-esp-elf", "xtensa-esp32s3-elf", "xtensa-esp32-elf")
+                "esp32:riscv32-esp-elf-gcc" -> listOf("riscv32-esp-elf")
+                else -> emptyList()
+            }
+            val detectedSysroot = if (sysrootTriples.isNotEmpty()) {
+                inspectSysrootRoots(sysrootCandidates, sysrootTriples)?.rootDir?.absolutePath
+            } else null
 
             if (isChipSdkLibs) {
                 val mcu = tc.name.substringBefore("-libs").lowercase()
@@ -159,18 +177,21 @@ class ToolchainManager(
                     instVersion = inst?.version ?: tc.version,
                 )
             } else {
-                val resolvedFile = tc.binaries.firstNotNullOfOrNull { bin ->
-                    findExecutableBinary(bin, searchDirs)
-                } ?: inst?.installPath?.let { p ->
-                    val dir = File(p)
-                    if (dir.isDirectory) {
-                        tc.binaries.firstNotNullOfOrNull { bName ->
-                            dir.walkTopDown().maxDepth(5).firstOrNull { it.isFile && it.name == bName }
-                        }
-                    } else null
-                }
+                val resolvedFile = findFirstExecutableInOrder(tc.binaries, searchDirs)
+                    ?: inst?.installPath?.let { p ->
+                        val dir = File(p)
+                        if (dir.isDirectory) {
+                            findFirstExecutableInOrder(tc.binaries, listOf(dir))
+                        } else null
+                    }
 
                 val missingDeps = computeMissingDependencies(tc, resolvedFile, searchDirs, null)
+                val isJniExec = resolvedFile != null && isJniPackagedBinary(resolvedFile)
+                val baseTc = tc.copy(
+                    sysrootInstalledPath = detectedSysroot,
+                    isDesktopGlibcArchive = tc.isDesktopGlibcArchive && !isJniExec,
+                    targetArch = if (isJniExec) "aarch64-linux-android (Bionic PIE in nativeLibraryDir)" else tc.targetArch,
+                )
                 if (resolvedFile != null) {
                     val elf = NativeBridge.inspectElf(resolvedFile.absolutePath)
                     val probe = NativeBridge.probeAndRun(
@@ -179,7 +200,7 @@ class ToolchainManager(
                         storage.tempCacheDir.absolutePath,
                     )
                     evaluateToolchainStatus(
-                        tc = tc,
+                        tc = baseTc,
                         resolvedFile = resolvedFile,
                         isChipSdkLibs = false,
                         sdkDirValid = false,
@@ -193,7 +214,7 @@ class ToolchainManager(
                     )
                 } else {
                     evaluateToolchainStatus(
-                        tc = tc,
+                        tc = baseTc,
                         resolvedFile = null,
                         isChipSdkLibs = false,
                         sdkDirValid = false,
@@ -239,16 +260,12 @@ class ToolchainManager(
                 if (!hasAnyXtensaLibs) missing.add("esp32s3-libs / esp32-libs SDK")
                 if (resolvedFile != null) {
                     val toolDirs = buildToolSiblingDirs(resolvedFile, searchDirs)
-                    if (findExecutableBinary("xtensa-esp32s3-elf-gcc", toolDirs) == null &&
-                        findExecutableBinary("xtensa-esp-elf-gcc", toolDirs) == null &&
+                    if (findFirstExecutableInOrder(listOf("xtensa-esp-elf-gcc", "xtensa-esp32s3-elf-gcc", "xtensa-esp32-elf-gcc"), toolDirs) == null &&
                         resolveCompanionInternalTool(resolvedFile, "gcc", customDirs = toolDirs) == null
                     ) {
                         missing.add("xtensa C compiler (gcc)")
                     }
-                    if (findExecutableBinary("xtensa-esp32s3-elf-gcc-ar", toolDirs) == null &&
-                        findExecutableBinary("xtensa-esp-elf-gcc-ar", toolDirs) == null &&
-                        findExecutableBinary("xtensa-esp32s3-elf-ar", toolDirs) == null &&
-                        findExecutableBinary("xtensa-esp-elf-ar", toolDirs) == null &&
+                    if (findFirstExecutableInOrder(listOf("xtensa-esp-elf-gcc-ar", "xtensa-esp32s3-elf-gcc-ar", "xtensa-esp-elf-ar", "xtensa-esp32s3-elf-ar"), toolDirs) == null &&
                         resolveCompanionInternalTool(resolvedFile, "ar", customDirs = toolDirs) == null
                     ) {
                         missing.add("xtensa archiver (ar)")
@@ -463,15 +480,12 @@ class ToolchainManager(
 
     fun resolveExecutable(toolBinaryName: String, customToolchainDir: String = ""): File? {
         val searchDirs = buildSearchDirs(customToolchainDir)
-        return findExecutableBinary(toolBinaryName, searchDirs)
+        return findFirstExecutableInOrder(listOf(toolBinaryName), searchDirs)
     }
 
     fun resolveFirstExecutable(candidates: List<String>, customToolchainDir: String = ""): File? {
         val searchDirs = buildSearchDirs(customToolchainDir)
-        for (name in candidates) {
-            findExecutableBinary(name, searchDirs)?.let { return it }
-        }
-        return null
+        return findFirstExecutableInOrder(candidates, searchDirs)
     }
 
     private fun buildSearchDirs(customToolchainDir: String): List<File> = buildList {
@@ -646,6 +660,49 @@ class ToolchainManager(
         )
         transcript.appendLine("\n[Test 4] $c4Detail")
 
+        // Check 5: ESP32 Xtensa Bionic Compiler & Sysroot Readiness
+        val xtensaExec = resolveFirstExecutable(
+            listOf("xtensa-esp-elf-g++", "xtensa-esp32s3-elf-g++", "xtensa-esp32-elf-g++"),
+            customToolchainDir,
+        )
+        val xtensaCheck: Api36PocCheck = if (xtensaExec == null) {
+            Api36PocCheck(
+                id = "esp32_bionic_exec",
+                title = "5. ESP32 Xtensa Bionic PIE Toolchain",
+                passed = false,
+                summary = "Not bundled in nativeLibraryDir (requires CI Bionic jniLibs build)",
+                detail = "No libxtensa_esp_elf_gpp.so found in $nativeLibDir; desktop GNU/Linux archives in filesDir are blocked by SELinux W^X and /lib/ld-linux-aarch64.so.1 ABI mismatch.",
+            )
+        } else {
+            val xtElf = NativeBridge.inspectElf(xtensaExec.absolutePath)
+            val xtProbe = NativeBridge.probeAndRun(xtensaExec.absolutePath, listOf("--version"), storage.tempCacheDir.absolutePath)
+            val xtSysroot = discoverTargetSysroot(xtensaExec, listOf("xtensa-esp-elf", "xtensa-esp32s3-elf", "xtensa-esp32-elf"), customToolchainDir)
+            val xtPlugin = resolveDynConfigPlugin("esp32s3", customToolchainDir, xtensaExec.parentFile)
+            val s3Libs = findChipSdkDir("esp32s3", null)
+            val xtOk = xtElf.validElf && xtElf.isBionicCompatible && xtProbe.execveSucceeded &&
+                xtProbe.exitCode == 0 && xtSysroot != null && xtPlugin != null && s3Libs != null
+            val xtDetail = buildString {
+                appendLine("Path: ${xtensaExec.absolutePath}")
+                appendLine("ELF: ${xtElf.summary}")
+                appendLine("execve(): succeeded=${xtProbe.execveSucceeded}, exit=${xtProbe.exitCode}, errno=${xtProbe.errNo}")
+                appendLine("dynconfig=${xtPlugin?.name ?: "MISSING"} | sysroot=${xtSysroot?.rootDir?.name ?: "MISSING"} | esp32s3-libs=${s3Libs?.name ?: "MISSING"}")
+                append("stdout: ${xtProbe.output.trim().ifBlank { xtProbe.errorReason }}")
+            }
+            Api36PocCheck(
+                id = "esp32_bionic_exec",
+                title = "5. ESP32 Xtensa Bionic PIE Toolchain",
+                passed = xtOk,
+                summary = when {
+                    !xtElf.isBionicCompatible || !xtProbe.execveSucceeded -> "Incompatible binary (${xtElf.summary})"
+                    xtSysroot == null || s3Libs == null || xtPlugin == null -> "Executable Bionic compiler found; missing sysroot/libs/plugin"
+                    else -> xtProbe.output.lineSequence().firstOrNull().orEmpty().ifBlank { "Xtensa Bionic PIE verified" }
+                },
+                detail = xtDetail,
+            )
+        }
+        checks.add(xtensaCheck)
+        transcript.appendLine("\n[Test 5] ${xtensaCheck.detail}")
+
         Api36ExecutionPocReport(
             androidRelease = Build.VERSION.RELEASE,
             sdkInt = sdkInt,
@@ -678,6 +735,19 @@ class ToolchainManager(
         toolchain: ToolchainInfo,
         onProgress: (Float, String) -> Unit,
     ): Result<InstalledToolchainEntity> = withContext(Dispatchers.IO) {
+        if (toolchain.isDesktopGlibcArchive) {
+            return@withContext Result.failure(
+                IllegalStateException(
+                    "${toolchain.name} (${toolchain.version}) upstream archive is a desktop glibc Linux binary " +
+                        "(/lib/ld-linux-aarch64.so.1, non-PIE) and cannot execute under Android SELinux W^X. " +
+                        if (toolchain.bionicSysrootUrl.isNotBlank()) {
+                            "Use 'Download Bionic Sysroot' instead and bundle Android Bionic PIE executables via jniLibs."
+                        } else {
+                            "Supply an Android Bionic PIE build in jniLibs or custom toolchain path."
+                        }
+                )
+            )
+        }
         if (!storage.isOnline()) {
             return@withContext Result.failure(IllegalStateException("Internet required to download ${toolchain.name}"))
         }
@@ -750,9 +820,7 @@ class ToolchainManager(
                     probeSummary = "Missing flags/defines, lib/, or ld/ directory in archive"
                 }
             } else {
-                val binFile = toolchain.binaries.firstNotNullOfOrNull { binName ->
-                    destDir.walkTopDown().maxDepth(5).firstOrNull { it.isFile && it.name == binName }
-                }
+                val binFile = findFirstExecutableInOrder(toolchain.binaries, listOf(destDir))
                 if (binFile != null) {
                     binFile.setExecutable(true, false)
                     val elf = NativeBridge.inspectElf(binFile.absolutePath)
@@ -796,34 +864,128 @@ class ToolchainManager(
         }
     }
 
+    suspend fun installBionicSysroot(
+        toolchain: ToolchainInfo,
+        onProgress: (Float, String) -> Unit,
+    ): Result<InstalledToolchainEntity> = withContext(Dispatchers.IO) {
+        if (!storage.isOnline()) {
+            return@withContext Result.failure(IllegalStateException("Internet required to download Bionic sysroot"))
+        }
+        val sysrootUrl = toolchain.bionicSysrootUrl
+        if (sysrootUrl.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("No Bionic sysroot archive URL defined for ${toolchain.name}"))
+        }
+        if (!storage.hasMinimumFreeSpace(64L * 1024 * 1024)) {
+            return@withContext Result.failure(IllegalStateException("Insufficient free storage space for sysroot."))
+        }
+
+        val canonicalId = canonicalIdFor(toolchain.id)
+        val safeId = canonicalId.replace(":", "_").replace("/", "_")
+        val archiveFile = File(storage.tempCacheDir, sysrootUrl.substringAfterLast('/'))
+        val destDir = File(storage.toolchainsDir, "${safeId}_sysroot")
+
+        try {
+            onProgress(0.05f, "Downloading Bionic sysroot (${archiveFile.name})...")
+            val req = Request.Builder().url(sysrootUrl).header("User-Agent", "ARDROID-IDE/1.0").build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(
+                        IllegalStateException(
+                            "HTTP ${resp.code} fetching ${archiveFile.name}. " +
+                                "Run GitHub Action 'Build ESP32 Bionic Toolchain (Android ARM64)' to publish the Bionic sysroot release asset."
+                        )
+                    )
+                }
+                val body = resp.body ?: return@withContext Result.failure(IllegalStateException("Empty HTTP body"))
+                val total = body.contentLength()
+                var downloaded = 0L
+                archiveFile.outputStream().use { out ->
+                    body.byteStream().use { input ->
+                        val buf = ByteArray(16384)
+                        while (true) {
+                            val r = input.read(buf)
+                            if (r <= 0) break
+                            out.write(buf, 0, r)
+                            downloaded += r
+                            if (total > 0) {
+                                onProgress((downloaded.toFloat() / total).coerceIn(0f, 1f) * 0.65f, "Downloaded ${WorkspaceStorageManager.formatBytes(downloaded)}")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (toolchain.bionicSysrootSha256.isNotBlank()) {
+                onProgress(0.70f, "Verifying sysroot SHA-256...")
+                val sha = storage.computeSha256(archiveFile)
+                if (!sha.equals(toolchain.bionicSysrootSha256, ignoreCase = true)) {
+                    archiveFile.delete()
+                    return@withContext Result.failure(IllegalStateException("Sysroot SHA-256 checksum mismatch"))
+                }
+            }
+
+            onProgress(0.75f, "Extracting executable-free target sysroot...")
+            destDir.deleteRecursively()
+            destDir.mkdirs()
+            ArchiveExtractor.extract(archiveFile, destDir)
+            archiveFile.delete()
+
+            // Remove any unexpected executable ELF binaries so filesDir remains strictly data-only
+            var removedExecs = 0
+            destDir.walkTopDown().filter { it.isFile }.forEach { f ->
+                val elf = NativeBridge.inspectElf(f.absolutePath)
+                if (elf.validElf && (elf.summary.contains("ET_EXEC") || elf.summary.contains("ET_DYN"))) {
+                    f.delete()
+                    removedExecs++
+                }
+            }
+
+            val triples = if (canonicalId.contains("riscv32")) {
+                listOf("riscv32-esp-elf")
+            } else {
+                listOf("xtensa-esp-elf", "xtensa-esp32s3-elf", "xtensa-esp32-elf")
+            }
+            val layout = inspectSysrootRoots(listOf(destDir), triples)
+            if (layout == null) {
+                return@withContext Result.failure(IllegalStateException("Extracted archive does not contain valid headers/CRT sysroot layout"))
+            }
+
+            val summary = "Headers=${layout.includeDirs.size}, LibDirs=${layout.libDirs.size}, CRT=${layout.crtObjects.keys.joinToString(",")}" +
+                if (removedExecs > 0) " (stripped $removedExecs executables)" else ""
+            val entity = InstalledToolchainEntity(
+                toolchainId = "${canonicalId}_sysroot",
+                name = "${toolchain.name} Sysroot",
+                version = toolchain.version,
+                targetArch = "target-headers-and-static-crt",
+                installPath = layout.rootDir.absolutePath,
+                sizeBytes = storage.directorySize(destDir),
+                status = ToolchainStatus.INSTALLED_UNVERIFIED.name,
+                probeDiagnostic = summary,
+            )
+            toolchainDao.upsert(entity)
+            refreshToolchainInventory()
+            onProgress(1.0f, "Sysroot installed: $summary")
+            Result.success(entity)
+        } catch (t: Throwable) {
+            archiveFile.delete()
+            Result.failure(t)
+        }
+    }
+
     suspend fun removeToolchain(toolchainId: String) = withContext(Dispatchers.IO) {
         val canonicalId = canonicalIdFor(toolchainId)
-        val idsToRemove = listOf(toolchainId, canonicalId) + aliasIdsFor(canonicalId)
+        val idsToRemove = listOf(toolchainId, canonicalId, "${canonicalId}_sysroot") + aliasIdsFor(canonicalId)
         for (id in idsToRemove.distinct()) {
             val safeId = id.replace(":", "_").replace("/", "_")
             File(storage.toolchainsDir, safeId).deleteRecursively()
+            File(storage.toolchainsDir, "${safeId}_sysroot").deleteRecursively()
             toolchainDao.deleteById(id)
         }
         refreshToolchainInventory()
     }
 
-    private fun findExecutableBinary(toolName: String, searchDirs: List<File>): File? {
-        val jniMappedName = toJniLibName(toolName)
-        for (dir in searchDirs) {
-            if (!dir.exists()) continue
-            val direct = File(dir, toolName)
-            if (direct.isFile) return direct
-            val binSub = File(dir, "bin/$toolName")
-            if (binSub.isFile) return binSub
-            val jniFile = File(dir, jniMappedName)
-            if (jniFile.isFile) return jniFile
-            val nested = dir.walkTopDown().maxDepth(4).firstOrNull {
-                it.isFile && (it.name == toolName || it.name == jniMappedName)
-            }
-            if (nested != null) return nested
-        }
-        return null
-    }
+    private fun findExecutableBinary(toolName: String, searchDirs: List<File>): File? =
+        findFirstExecutableInOrder(listOf(toolName), searchDirs)
 
     private fun baselineToolchains(): List<ToolchainInfo> = listOf(
         ToolchainInfo(
@@ -837,10 +999,11 @@ class ToolchainManager(
         ToolchainInfo(
             id = "esp32:xtensa-esp32-elf-gcc",
             name = "Xtensa ESP32/S2/S3 GCC (esp-x32)",
-            targetArch = "aarch64-linux-android (Bionic PIE required for API 29-36)",
+            targetArch = "aarch64-linux-android (Bionic PIE in jniLibs + sysroot in filesDir)",
             version = "15.2.0_20251204",
-            description = "Xtensa LX6/LX7 cross-compiler for ESP32, ESP32-S2, and ESP32-S3. Upstream Espressif archives are desktop glibc (non-PIE, /lib/ld-linux-aarch64.so.1) and blocked on Android API 29-36 unless replaced with an Android Bionic PIE build in jniLibs or custom path.",
-            binaries = listOf("xtensa-esp32s3-elf-g++", "xtensa-esp-elf-g++", "xtensa-esp32-elf-g++", "xtensa-esp32s3-elf-gcc", "xtensa-esp-elf-gcc"),
+            description = "Xtensa LX6/LX7 cross-compiler for ESP32, ESP32-S2, and ESP32-S3. Android requires Bionic PIE executables in jniLibs (nativeLibraryDir) paired with executable-free target headers/CRT sysroot. Upstream Espressif aarch64-linux-gnu archives are desktop glibc and blocked by SELinux W^X.",
+            binaries = listOf("xtensa-esp-elf-g++", "xtensa-esp32s3-elf-g++", "xtensa-esp32-elf-g++", "xtensa-esp-elf-gcc", "xtensa-esp32s3-elf-gcc"),
+            bionicSysrootUrl = PackageIndexParser.XTENSA_BIONIC_SYSROOT_URL,
         ),
         ToolchainInfo(
             id = "esp32:esp32s3-libs",
@@ -853,10 +1016,11 @@ class ToolchainManager(
         ToolchainInfo(
             id = "esp32:riscv32-esp-elf-gcc",
             name = "RISC-V ESP32-C3/C6 GCC (esp-rv32)",
-            targetArch = "aarch64-linux-android (Bionic PIE required for API 29-36)",
+            targetArch = "aarch64-linux-android (Bionic PIE in jniLibs + sysroot in filesDir)",
             version = "15.2.0_20251204",
-            description = "RISC-V 32-bit cross-compiler for ESP32-C3 and ESP32-C6.",
+            description = "RISC-V 32-bit cross-compiler for ESP32-C3 and ESP32-C6. Requires Bionic PIE executables in jniLibs + executable-free target sysroot.",
             binaries = listOf("riscv32-esp-elf-g++", "riscv32-esp-elf-gcc"),
+            bionicSysrootUrl = PackageIndexParser.RISCV32_BIONIC_SYSROOT_URL,
         ),
         ToolchainInfo(
             id = "arduino:avr-gcc",
@@ -1009,16 +1173,58 @@ class ToolchainManager(
             return null
         }
 
+        /**
+         * Searches directories OUTERMOST (nativeLibraryDir -> customToolchainDir -> filesDir)
+         * and candidate binary names INNERMOST so Bionic jniLibs executables are never shadowed
+         * by legacy desktop binaries in app_data_file.
+         */
+        fun findFirstExecutableInOrder(candidates: List<String>, searchDirs: List<File>): File? {
+            if (candidates.isEmpty()) return null
+            for (dir in searchDirs) {
+                if (!dir.exists()) continue
+                for (toolName in candidates) {
+                    val jniMappedName = toJniLibName(toolName)
+                    val jniFile = File(dir, jniMappedName)
+                    if (jniFile.isFile) return jniFile
+                    val direct = File(dir, toolName)
+                    if (direct.isFile) return direct
+                    val binSub = File(dir, "bin/$toolName")
+                    if (binSub.isFile) return binSub
+                }
+                val acceptedNames = candidates.flatMap { listOf(it, toJniLibName(it)) }.toSet()
+                val matches = dir.walkTopDown().maxDepth(4).filter {
+                    it.isFile && it.name in acceptedNames
+                }.toList()
+                if (matches.isNotEmpty()) {
+                    for (toolName in candidates) {
+                        val jniName = toJniLibName(toolName)
+                        matches.firstOrNull { it.name == jniName || it.name == toolName }?.let { return it }
+                    }
+                }
+            }
+            return null
+        }
+
         fun canonicalIdFor(id: String): String = when (id) {
-            "esp32:esp-x32" -> "esp32:xtensa-esp32-elf-gcc"
-            "esp32:esp-rv32" -> "esp32:riscv32-esp-elf-gcc"
+            "esp32:esp-x32",
+            "esp32:xtensa-esp32s3-elf-gcc",
+            "esp32:xtensa-esp-elf-gcc" -> "esp32:xtensa-esp32-elf-gcc"
+            "esp32:esp-rv32",
+            "esp32:riscv32-esp32c3-elf-gcc" -> "esp32:riscv32-esp-elf-gcc"
             "rp2040:pqt-gcc" -> "rp2040:arm-none-eabi-gcc"
             else -> id
         }
 
         fun aliasIdsFor(canonicalId: String): List<String> = when (canonicalId) {
-            "esp32:xtensa-esp32-elf-gcc" -> listOf("esp32:esp-x32")
-            "esp32:riscv32-esp-elf-gcc" -> listOf("esp32:esp-rv32")
+            "esp32:xtensa-esp32-elf-gcc" -> listOf(
+                "esp32:esp-x32",
+                "esp32:xtensa-esp32s3-elf-gcc",
+                "esp32:xtensa-esp-elf-gcc",
+            )
+            "esp32:riscv32-esp-elf-gcc" -> listOf(
+                "esp32:esp-rv32",
+                "esp32:riscv32-esp32c3-elf-gcc",
+            )
             "rp2040:arm-none-eabi-gcc" -> listOf("rp2040:pqt-gcc")
             else -> emptyList()
         }

@@ -121,6 +121,10 @@ data class ToolchainInfo(
     val probeDiagnostic: String = "",
     val missingDependencies: List<String> = emptyList(),
     val compilationVerificationSummary: String = "",
+    val isDesktopGlibcArchive: Boolean = false,
+    val bionicSysrootUrl: String = "",
+    val bionicSysrootSha256: String = "",
+    val sysrootInstalledPath: String? = null,
 )
 
 @Serializable

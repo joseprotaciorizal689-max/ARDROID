@@ -67,6 +67,7 @@ fun ToolchainsScreen(
     onReProbe: () -> Unit,
     onRunApi36Poc: () -> Unit,
     onInstallToolchain: (ToolchainInfo) -> Unit,
+    onInstallSysroot: (ToolchainInfo) -> Unit = {},
     onRemoveToolchain: (String) -> Unit,
 ) {
     Column(
@@ -267,6 +268,7 @@ fun ToolchainsScreen(
                     taskProgress = taskProgress,
                     onRunApi36Poc = onRunApi36Poc,
                     onInstallToolchain = onInstallToolchain,
+                    onInstallSysroot = onInstallSysroot,
                     onRemoveToolchain = onRemoveToolchain,
                 )
             }
@@ -274,6 +276,7 @@ fun ToolchainsScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ToolchainStatusCard(
     tc: ToolchainInfo,
@@ -282,6 +285,7 @@ private fun ToolchainStatusCard(
     taskProgress: Float?,
     onRunApi36Poc: () -> Unit,
     onInstallToolchain: (ToolchainInfo) -> Unit,
+    onInstallSysroot: (ToolchainInfo) -> Unit,
     onRemoveToolchain: (String) -> Unit,
 ) {
     val (statusIcon, containerColor, contentColor) = when (tc.status) {
@@ -332,7 +336,7 @@ private fun ToolchainStatusCard(
                     Text(
                         "v${tc.version} • ${tc.targetArch}",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = if (tc.isDesktopGlibcArchive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                     )
                 }
                 AssistChip(
@@ -362,7 +366,7 @@ private fun ToolchainStatusCard(
             )
             if (tc.sizeBytes > 0) {
                 Text(
-                    "Package Size: ${WorkspaceStorageManager.formatBytes(tc.sizeBytes)}",
+                    "Upstream Index Size: ${WorkspaceStorageManager.formatBytes(tc.sizeBytes)}",
                     style = MaterialTheme.typography.labelSmall,
                 )
             }
@@ -372,6 +376,21 @@ private fun ToolchainStatusCard(
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = MonoFontFamily,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (!tc.sysrootInstalledPath.isNullOrBlank()) {
+                Text(
+                    "Sysroot: ${tc.sysrootInstalledPath}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = MonoFontFamily,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            if (tc.isDesktopGlibcArchive) {
+                Text(
+                    "Upstream host archive is desktop glibc (blocked by Android W^X). Android execution requires Bionic PIE jniLibs.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
                 )
             }
             if (tc.missingDependencies.isNotEmpty()) {
@@ -414,13 +433,27 @@ private fun ToolchainStatusCard(
             }
 
             Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 val isBuiltin = tc.id == "ardroid:builtin-avrcc"
+                val hasSysrootOption = tc.bionicSysrootUrl.isNotBlank() &&
+                    (tc.isDesktopGlibcArchive || tc.downloadUrl.isBlank() || tc.installedPath?.contains("/lib/") == true || tc.sysrootInstalledPath.isNullOrBlank())
+                val canDownloadDirect = !tc.isDesktopGlibcArchive && (tc.downloadUrl.isNotBlank() || tc.id == "esp32:esp32s3-libs")
                 Button(
                     onClick = {
-                        if (isBuiltin) onRunApi36Poc() else onInstallToolchain(tc)
+                        when {
+                            isBuiltin -> onRunApi36Poc()
+                            hasSysrootOption && !tc.id.endsWith("-libs") -> onInstallSysroot(tc)
+                            else -> onInstallToolchain(tc)
+                        }
                     },
-                    enabled = if (isBuiltin) !isRunningPoc else (isOnline && taskProgress == null && (tc.downloadUrl.isNotBlank() || tc.id == "esp32:esp32s3-libs")),
+                    enabled = when {
+                        isBuiltin -> !isRunningPoc
+                        hasSysrootOption && !tc.id.endsWith("-libs") -> isOnline && taskProgress == null
+                        else -> isOnline && taskProgress == null && canDownloadDirect
+                    },
                 ) {
                     Icon(
                         if (isBuiltin) Icons.Default.Science else Icons.Default.CloudDownload,
@@ -431,8 +464,11 @@ private fun ToolchainStatusCard(
                     Text(
                         when {
                             isBuiltin -> "Verify Build PoC"
-                            tc.downloadUrl.isNotBlank() -> "Download & Probe"
+                            hasSysrootOption && !tc.id.endsWith("-libs") ->
+                                if (tc.sysrootInstalledPath != null) "Reinstall Bionic Sysroot" else "Download Bionic Sysroot"
                             tc.id == "esp32:esp32s3-libs" -> "Sync & Download SDK Libs"
+                            tc.isDesktopGlibcArchive -> "Desktop glibc Blocked"
+                            tc.downloadUrl.isNotBlank() -> "Download & Probe"
                             else -> "Sync Board Index First"
                         }
                     )
@@ -441,7 +477,7 @@ private fun ToolchainStatusCard(
                     OutlinedButton(onClick = { onRemoveToolchain(tc.id) }) {
                         Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Remove")
+                        Text(if (tc.status == ToolchainStatus.DOWNLOADED_INCOMPATIBLE) "Remove Incompatible" else "Remove")
                     }
                 }
             }

@@ -11,6 +11,14 @@ on:
         description: "Minimum Android API level for Bionic sysroot"
         required: true
         default: "24"
+      publish_release:
+        description: "Publish verified jniLibs and sysroot archives to GitHub Releases"
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: write
 
 jobs:
   build-esp-bionic-toolchain:
@@ -159,6 +167,24 @@ jobs:
             grep -q "Machine:.*AArch64" /tmp/elf-check.txt
             grep -q "/system/bin/linker64" /tmp/elf-check.txt
             grep -q "LOAD.*0x4000" /tmp/elf-check.txt
+            if grep -qE "/lib/ld-linux|libc\.so\.6|libstdc\+\+\.so" /tmp/elf-check.txt; then
+              echo "::error::Desktop glibc reference detected in $bin_path"
+              cat /tmp/elf-check.txt
+              exit 1
+            fi
+          }
+
+          verify_bionic_shared_lib() {
+            local so_path="$1"
+            "$READELF" -h -l -d "$so_path" > /tmp/elf-check.txt
+            grep -q "Type:.*DYN" /tmp/elf-check.txt
+            grep -q "Machine:.*AArch64" /tmp/elf-check.txt
+            grep -q "LOAD.*0x4000" /tmp/elf-check.txt
+            if grep -qE "/lib/ld-linux|libc\.so\.6" /tmp/elf-check.txt; then
+              echo "::error::Desktop glibc reference detected in shared plugin $so_path"
+              cat /tmp/elf-check.txt
+              exit 1
+            fi
           }
 
           for suffix in g++ gcc gcc-ar objcopy size; do
@@ -194,10 +220,9 @@ jobs:
 
           if [ "$CTNG_TARGET" = "xtensa-esp-elf" ]; then
             for chip_dyn in esp32 esp32s2 esp32s3; do
-              DYN_SO="$(find "$OUT_BIN_DIR" -type f -name "xtensa_${chip_dyn}.so" | head -n 1)"
+              DYN_SO="$(find "$OUT_BIN_DIR" -type f \( -name "xtensa_${chip_dyn}.so" -o -name "libxtensa_${chip_dyn}.so" \) | head -n 1)"
               if [ -n "$DYN_SO" ]; then
-                "$READELF" -h -l "$DYN_SO" | grep -q "Machine:.*AArch64"
-                "$READELF" -l "$DYN_SO" | grep -q "LOAD.*0x4000"
+                verify_bionic_shared_lib "$DYN_SO"
                 cp "$DYN_SO" "$JNI_STAGE/libxtensa_${chip_dyn}.so"
               fi
             done
@@ -209,9 +234,23 @@ jobs:
           [ -d "$OUT_BIN_DIR/$TRIPLE/lib" ] && mkdir -p "$SYSROOT_STAGE/$TRIPLE" && cp -a "$OUT_BIN_DIR/$TRIPLE/lib" "$SYSROOT_STAGE/$TRIPLE/"
           [ -d "$OUT_BIN_DIR/lib/gcc" ] && mkdir -p "$SYSROOT_STAGE/lib" && cp -a "$OUT_BIN_DIR/lib/gcc" "$SYSROOT_STAGE/lib/"
 
+          # Strip any stray executable scripts/host plugins/ELF binaries from sysroot stage
+          find "$SYSROOT_STAGE" -type f \( -name "*.la" -o -executable \) -delete || true
+          find "$SYSROOT_STAGE" -type f | while read -r f; do
+            if head -c 4 "$f" | grep -q $'\x7fELF'; then
+              if "$READELF" -h "$f" 2>/dev/null | grep -qE "Type:.*(EXEC|DYN)"; then
+                echo "::warning::Removing executable/shared ELF from sysroot: $f"
+                rm -f "$f"
+              fi
+            fi
+          done
+
           tar -cJf "/tmp/ardroid-${CTNG_TARGET}-android-arm64.tar.xz" -C /tmp/ctng-build/builds "$CTNG_TARGET"
           tar -cJf "/tmp/ardroid-${CTNG_TARGET}-jnilibs-arm64.tar.xz" -C /tmp/bionic-jni-stage jniLibs
           tar -cJf "/tmp/ardroid-${CTNG_TARGET}-sysroot.tar.xz" -C /tmp/bionic-sysroot-stage "${CTNG_TARGET}-sysroot"
+
+          ls -lh "$JNI_STAGE"
+          sha256sum "/tmp/ardroid-${CTNG_TARGET}-jnilibs-arm64.tar.xz" "/tmp/ardroid-${CTNG_TARGET}-sysroot.tar.xz" > "/tmp/ardroid-${CTNG_TARGET}.sha256"
 
       - name: Upload Bionic Toolchain Artifacts
         uses: actions/upload-artifact@v6
@@ -221,3 +260,57 @@ jobs:
             /tmp/ardroid-${{ matrix.ctng_target }}-android-arm64.tar.xz
             /tmp/ardroid-${{ matrix.ctng_target }}-jnilibs-arm64.tar.xz
             /tmp/ardroid-${{ matrix.ctng_target }}-sysroot.tar.xz
+            /tmp/ardroid-${{ matrix.ctng_target }}.sha256
+
+  publish-release:
+    if: ${{ inputs.publish_release }}
+    needs: build-esp-bionic-toolchain
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download built Bionic toolchain artifacts
+        uses: actions/download-artifact@v5
+        with:
+          path: /tmp/release-assets
+
+      - name: Prepare GitHub Release assets and manifest
+        env:
+          TAG: bionic-esp32-${{ inputs.esp_toolchain_tag }}
+        run: |
+          mkdir -p /tmp/release-flat
+          find /tmp/release-assets -type f -name "*.tar.xz" -exec mv {} /tmp/release-flat/ \;
+          cd /tmp/release-flat
+          sha256sum *.tar.xz > SHA256SUMS.txt
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          root = pathlib.Path("/tmp/release-flat")
+          entries = []
+          for p in sorted(root.glob("*.tar.xz")):
+              h = hashlib.sha256(p.read_bytes()).hexdigest()
+              entries.append({
+                  "fileName": p.name,
+                  "sizeBytes": p.stat().st_size,
+                  "sha256": h,
+              })
+          manifest = {
+              "tag": os.environ["TAG"],
+              "abi": "arm64-v8a",
+              "bionicLinker": "/system/bin/linker64",
+              "pageAlignmentBytes": 16384,
+              "archives": entries,
+          }
+          (root / "bionic-toolchain-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          PY
+          cat /tmp/release-flat/bionic-toolchain-manifest.json
+
+      - name: Publish Bionic toolchain GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: bionic-esp32-${{ inputs.esp_toolchain_tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" /tmp/release-flat/* --clobber
+          else
+            gh release create "$TAG" /tmp/release-flat/* \
+              --title "ARDROID Bionic ESP32 Toolchain (${{ inputs.esp_toolchain_tag }})" \
+              --notes "Android AArch64 Bionic PIE (ET_DYN, /system/bin/linker64, 16KB page aligned) Xtensa & RISC-V toolchains + executable-free sysroots."
+          fi

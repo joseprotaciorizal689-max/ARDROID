@@ -390,6 +390,7 @@ fun ArdroidApp(
                                         onReProbe = viewModel::reProbeToolchains,
                                         onRunApi36Poc = viewModel::runApi36ExecutionPoc,
                                         onInstallToolchain = viewModel::installToolchain,
+                                        onInstallSysroot = viewModel::installBionicSysroot,
                                         onRemoveToolchain = viewModel::removeToolchain,
                                     )
                                 }

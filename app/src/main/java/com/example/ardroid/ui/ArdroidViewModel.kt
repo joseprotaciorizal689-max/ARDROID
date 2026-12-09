@@ -725,6 +725,30 @@ class ArdroidViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun installBionicSysroot(tc: ToolchainInfo) {
+        refreshConnectivity()
+        viewModelScope.launch {
+            val res = toolchainManager.installBionicSysroot(tc) { pct, msg ->
+                _packageTaskProgress.value = pct
+                _packageTaskStatus.value = msg
+            }
+            _packageTaskProgress.value = null
+            _packageTaskStatus.value = null
+            val cur = settingsRepo.settingsFlow.first()
+            toolchainManager.refreshToolchainInventory(
+                boardRepo.indexToolchainsFlow.value,
+                cur.customToolchainDir,
+                cur.verifiedToolchains,
+            )
+            refreshStorageSummary()
+            res.onSuccess {
+                _snackbarMessage.value = "Installed ${it.name}: ${it.probeDiagnostic}"
+            }.onFailure {
+                _snackbarMessage.value = it.message ?: "Bionic sysroot install failed"
+            }
+        }
+    }
+
     fun removeToolchain(toolchainId: String) {
         viewModelScope.launch {
             toolchainManager.removeToolchain(toolchainId)

@@ -148,16 +148,37 @@ object PackageIndexParser {
 
                     if (arm64HostUrl.isNotBlank()) {
                         val id = "$pkgName:$toolName"
+                        val isDataOnlyArchive = hostLabel.equals("all", true) ||
+                            hostLabel.equals("any", true) ||
+                            toolName.endsWith("-libs", true)
+                        val isDesktopGlibc = !isDataOnlyArchive &&
+                            !hostLabel.contains("android", true) &&
+                            (hostLabel.contains("linux", true) ||
+                                arm64HostUrl.contains("linux-gnu", true) ||
+                                arm64HostUrl.contains("aarch64-linux", true))
+                        val sysrootUrl = inferBionicSysrootUrl(toolName)
+                        val displayArch = when {
+                            isDesktopGlibc -> "${hostLabel.ifEmpty { "aarch64-linux-gnu" }} (Desktop glibc — incompatible on Android)"
+                            hostLabel.isNotBlank() -> hostLabel
+                            else -> "aarch64-linux-android"
+                        }
+                        val desc = if (isDesktopGlibc) {
+                            "Upstream $pkgName tool ($hostLabel desktop glibc ELF; requires Android Bionic PIE build in jniLibs + executable-free sysroot)."
+                        } else {
+                            "Upstream tool from $pkgName index ($hostLabel)"
+                        }
                         val toolInfo = ToolchainInfo(
                             id = id,
                             name = toolName,
-                            targetArch = hostLabel.ifEmpty { "aarch64-linux-gnu" },
+                            targetArch = displayArch,
                             version = toolVersion,
-                            description = "Upstream tool from $pkgName index ($hostLabel)",
+                            description = desc,
                             binaries = inferBinariesForTool(toolName),
                             downloadUrl = arm64HostUrl,
                             sha256 = arm64Sha,
                             sizeBytes = arm64Size,
+                            isDesktopGlibcArchive = isDesktopGlibc,
+                            bionicSysrootUrl = sysrootUrl,
                         )
                         versionedTools["$id@$toolVersion"] = toolInfo
                         versionedTools["$toolName@$toolVersion"] = toolInfo
@@ -186,6 +207,17 @@ object PackageIndexParser {
 
     private fun JsonObject.str(key: String, default: String = ""): String =
         this[key]?.jsonPrimitive?.contentOrNull ?: default
+
+    const val XTENSA_BIONIC_SYSROOT_URL =
+        "https://github.com/joseprotaciorizal689-max/ARDROID/releases/download/bionic-esp32-esp-15.2.0_20251204/ardroid-xtensa-esp-elf-sysroot.tar.xz"
+    const val RISCV32_BIONIC_SYSROOT_URL =
+        "https://github.com/joseprotaciorizal689-max/ARDROID/releases/download/bionic-esp32-esp-15.2.0_20251204/ardroid-riscv32-esp-elf-sysroot.tar.xz"
+
+    private fun inferBionicSysrootUrl(toolName: String): String = when {
+        toolName.equals("esp-x32", true) || toolName.contains("xtensa-esp", true) -> XTENSA_BIONIC_SYSROOT_URL
+        toolName.equals("esp-rv32", true) || toolName.contains("riscv32-esp", true) -> RISCV32_BIONIC_SYSROOT_URL
+        else -> ""
+    }
 
     private fun inferBinariesForTool(toolName: String): List<String> = when {
         toolName.contains("avr-gcc", true) -> listOf("avr-gcc", "avr-g++", "avr-ar", "avr-objcopy", "avr-size")
