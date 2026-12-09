@@ -2,14 +2,160 @@ name: Build ARDROID Debug APK
 
 on:
   push:
+    branches:
+      - main
   workflow_dispatch:
+    inputs:
+      build_mode:
+        description: "Packaging profile (complete-offline requires all Bionic compilers, sysroots, cores & SDKs; dev-partial is explicitly marked incomplete)"
+        type: choice
+        required: true
+        default: "complete-offline"
+        options:
+          - complete-offline
+          - dev-partial
+      toolchain_release_tag:
+        description: "Optional override tag for prebuilt bionic-toolchain-* GitHub Release (leave blank for deterministic tag)"
+        type: string
+        required: false
+        default: ""
+      allow_ephemeral_dev_keystore:
+        description: "ONLY for dev-partial workflow_dispatch when persistent DEBUG_KEYSTORE_BASE64 secret is unavailable"
+        type: boolean
+        required: true
+        default: false
 
 permissions:
   contents: write
 
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  resolve-build-plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      build_mode: ${{ steps.plan.outputs.build_mode }}
+      toolchain_tag: ${{ steps.plan.outputs.toolchain_tag }}
+      toolchain_ready: ${{ steps.plan.outputs.toolchain_ready }}
+      version_code: ${{ steps.plan.outputs.version_code }}
+      version_name: ${{ steps.plan.outputs.version_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Compute deterministic toolchain dependency & monotonic semantic version
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_MODE: ${{ inputs.build_mode }}
+          INPUT_TOOLCHAIN_TAG: ${{ inputs.toolchain_release_tag }}
+        run: |
+          BUILD_MODE="${INPUT_MODE:-complete-offline}"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            BUILD_MODE="complete-offline"
+          fi
+
+          ESP_TAG="esp-15.2.0_20251204"
+          API_LEVEL="24"
+          if [ -n "$INPUT_TOOLCHAIN_TAG" ]; then
+            TOOLCHAIN_TAG="$INPUT_TOOLCHAIN_TAG"
+          else
+            CFG_HASH="$(sha256sum .github/workflows/build-esp32-bionic-toolchain.yml app/src/main/assets/ardroid_offline/offline_bundle_manifest.json | sha256sum | cut -c1-10)"
+            TOOLCHAIN_TAG="bionic-toolchain-${ESP_TAG}-api${API_LEVEL}-${CFG_HASH}"
+          fi
+
+          BASE_CODE="$(grep -E '^ARDROID_VERSION_CODE=' version.properties | cut -d'=' -f2 | tr -d '[:space:]')"
+          BASE_NAME="$(grep -E '^ARDROID_VERSION_NAME=' version.properties | cut -d'=' -f2 | tr -d '[:space:]')"
+          BASE_CODE="${BASE_CODE:-108}"
+          BASE_NAME="${BASE_NAME:-1.1.0}"
+
+          HIGHEST_PUBLISHED_CODE="$(gh release list --limit 30 --json name --jq '[.[] | .name | try (capture("\\((?<code>[0-9]+)\\)").code | tonumber) catch empty] | max // 107' 2>/dev/null || echo 107)"
+          MIN_NEXT_CODE=$((HIGHEST_PUBLISHED_CODE + 1))
+          if [ "$BASE_CODE" -ge "$MIN_NEXT_CODE" ]; then
+            FINAL_CODE="$BASE_CODE"
+          else
+            FINAL_CODE="$MIN_NEXT_CODE"
+          fi
+
+          if [ "$BUILD_MODE" = "dev-partial" ]; then
+            FINAL_NAME="${BASE_NAME}-dev.${GITHUB_RUN_NUMBER}"
+          else
+            FINAL_NAME="${BASE_NAME}"
+          fi
+
+          TOOLCHAIN_READY="false"
+          if gh release view "$TOOLCHAIN_TAG" >/dev/null 2>&1; then
+            TMP_CHK="/tmp/apk-plan-chk"
+            mkdir -p "$TMP_CHK"
+            if gh release download "$TOOLCHAIN_TAG" -p "SHA256SUMS.txt" -p "offline_bundle_manifest.json" -p "bionic-toolchain-manifest.json" -D "$TMP_CHK" --clobber 2>/dev/null; then
+              REQUIRED_FILES=(
+                "ardroid-xtensa-esp-elf-jnilibs-arm64.tar.xz"
+                "ardroid-riscv32-esp-elf-jnilibs-arm64.tar.xz"
+                "ardroid-avr-jnilibs-arm64.tar.xz"
+                "ardroid-arm-none-eabi-jnilibs-arm64.tar.xz"
+                "ardroid-xtensa-esp-elf-sysroot.tar.xz"
+                "ardroid-riscv32-esp-elf-sysroot.tar.xz"
+                "ardroid-avr-sysroot.tar.xz"
+                "ardroid-arm-none-eabi-sysroot.tar.xz"
+                "arduino-avr-core.tar.xz"
+                "rp2040-core.tar.xz"
+                "esp32-core.tar.xz"
+                "esp32-libs.tar.xz"
+                "esp32s2-libs.tar.xz"
+                "esp32s3-libs.tar.xz"
+                "esp32c3-libs.tar.xz"
+                "esp32c6-libs.tar.xz"
+              )
+              ASSETS_LIST="$(gh release view "$TOOLCHAIN_TAG" --json assets -q '.assets[].name')"
+              ALL_OK="true"
+              for req in "${REQUIRED_FILES[@]}"; do
+                if ! printf '%s\n' "$ASSETS_LIST" | grep -qx "$req"; then
+                  ALL_OK="false"
+                  break
+                fi
+                if ! grep -q "  $req\$" "$TMP_CHK/SHA256SUMS.txt"; then
+                  ALL_OK="false"
+                  break
+                fi
+              done
+              [ "$ALL_OK" = "true" ] && TOOLCHAIN_READY="true"
+            fi
+          fi
+
+          echo "build_mode=$BUILD_MODE" >> "$GITHUB_OUTPUT"
+          echo "toolchain_tag=$TOOLCHAIN_TAG" >> "$GITHUB_OUTPUT"
+          echo "toolchain_ready=$TOOLCHAIN_READY" >> "$GITHUB_OUTPUT"
+          echo "version_code=$FINAL_CODE" >> "$GITHUB_OUTPUT"
+          echo "version_name=$FINAL_NAME" >> "$GITHUB_OUTPUT"
+          echo "Plan: mode=$BUILD_MODE version=$FINAL_NAME ($FINAL_CODE) toolchain_tag=$TOOLCHAIN_TAG ready=$TOOLCHAIN_READY"
+
+  build-bionic-toolchains:
+    needs: [resolve-build-plan]
+    if: needs.resolve-build-plan.outputs.build_mode == 'complete-offline' && needs.resolve-build-plan.outputs.toolchain_ready != 'true'
+    uses: ./.github/workflows/build-esp32-bionic-toolchain.yml
+    with:
+      esp_toolchain_tag: "esp-15.2.0_20251204"
+      android_api_level: "24"
+      publish_release: true
+      force_rebuild: false
+    secrets: inherit
+
   build-debug-apk:
-    runs-on: ubuntu-latest
+    needs: [resolve-build-plan, build-bionic-toolchains]
+    if: |
+      always() &&
+      needs.resolve-build-plan.result == 'success' &&
+      (needs.resolve-build-plan.outputs.build_mode == 'dev-partial' ||
+       needs.build-bionic-toolchains.result == 'success' ||
+       needs.build-bionic-toolchains.result == 'skipped')
+    runs-on: ubuntu-24.04
+    env:
+      ARDROID_BUILD_MODE: ${{ needs.resolve-build-plan.outputs.build_mode }}
+      TOOLCHAIN_TAG: ${{ needs.build-bionic-toolchains.outputs.release_tag || needs.resolve-build-plan.outputs.toolchain_tag }}
+      ARDROID_VERSION_CODE: ${{ needs.resolve-build-plan.outputs.version_code }}
+      ARDROID_VERSION_NAME: ${{ needs.resolve-build-plan.outputs.version_name }}
 
     steps:
       - name: Checkout repository
@@ -31,10 +177,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-gradle-
 
-      - name: Prepare and verify debug keystore
+      - name: Prepare and enforce persistent signing identity
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
           EXPECTED_SHA256: ${{ secrets.DEBUG_KEYSTORE_SHA256 }}
+          ALLOW_EPHEMERAL_DEV: ${{ inputs.allow_ephemeral_dev_keystore }}
         run: |
           KEYSTORE_SOURCE=""
           if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
@@ -42,11 +189,11 @@ jobs:
             KEYSTORE_SOURCE="GitHub Secret (DEBUG_KEYSTORE_BASE64)"
           elif [ -f "debug.keystore.base64" ] && [ -s "debug.keystore.base64" ]; then
             tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
-            KEYSTORE_SOURCE="Repository file (debug.keystore.base64)"
+            KEYSTORE_SOURCE="Authorized local keystore file (debug.keystore.base64)"
           elif [ -f "debug.keystore" ] && [ -s "debug.keystore" ]; then
-            KEYSTORE_SOURCE="Repository file (debug.keystore)"
-          else
-            echo "::warning::Neither DEBUG_KEYSTORE_BASE64 secret nor debug.keystore.base64 was found. Generating an ephemeral Android debug keystore for this build; configure DEBUG_KEYSTORE_BASE64 in GitHub repository secrets if you need in-place APK upgrades across CI runs."
+            KEYSTORE_SOURCE="Authorized local keystore file (debug.keystore)"
+          elif [ "$ARDROID_BUILD_MODE" = "dev-partial" ] && [ "${ALLOW_EPHEMERAL_DEV:-false}" = "true" ]; then
+            echo "::warning::Generating ephemeral keystore ONLY because build_mode=dev-partial and allow_ephemeral_dev_keystore=true."
             rm -f debug.keystore
             keytool -genkeypair -v \
               -keystore debug.keystore \
@@ -58,7 +205,10 @@ jobs:
               -sigalg SHA256withRSA \
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
-            KEYSTORE_SOURCE="Ephemeral CI-generated debug keystore"
+            KEYSTORE_SOURCE="Explicitly authorized ephemeral dev keystore"
+          else
+            echo "::error::Missing DEBUG_KEYSTORE_BASE64 secret. Refusing to generate a replacement signing key automatically because rotating certificates breaks in-place APK upgrades."
+            exit 1
           fi
 
           if [ ! -s "debug.keystore" ]; then
@@ -72,22 +222,26 @@ jobs:
             exit 1
           fi
 
-          if [ -n "$EXPECTED_SHA256" ] && [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
-            echo "::error::Debug keystore SHA-256 mismatch (got $ACTUAL_SHA256, expected $EXPECTED_SHA256). Aborting to protect APK upgrade compatibility."
-            exit 1
+          if [ -n "$EXPECTED_SHA256" ]; then
+            NORM_EXP="$(printf '%s' "$EXPECTED_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+            NORM_ACT="$(printf '%s' "$ACTUAL_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+            if [ "$NORM_ACT" != "$NORM_EXP" ]; then
+              echo "::error::Signing certificate SHA-256 mismatch (got $ACTUAL_SHA256, expected $EXPECTED_SHA256). Aborting."
+              exit 1
+            fi
           fi
 
           ACTUAL_SHA256_HEX="$(printf '%s' "$ACTUAL_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
           echo "DEBUG_KEYSTORE_SOURCE=$KEYSTORE_SOURCE" >> "$GITHUB_ENV"
           echo "DEBUG_CERT_SHA256=$ACTUAL_SHA256" >> "$GITHUB_ENV"
           echo "DEBUG_CERT_SHA256_HEX=$ACTUAL_SHA256_HEX" >> "$GITHUB_ENV"
-          echo "Prepared debug.keystore from $KEYSTORE_SOURCE (SHA-256: $ACTUAL_SHA256)"
+          echo "Signing certificate prepared from $KEYSTORE_SOURCE (SHA-256: $ACTUAL_SHA256_HEX)"
 
       - name: Configure Android SDK licenses and install required NDK/CMake
         run: |
           SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           if [ -z "$SDK_DIR" ]; then
-            echo "Error: ANDROID_HOME / ANDROID_SDK_ROOT is not set on runner."
+            echo "::error::ANDROID_HOME / ANDROID_SDK_ROOT is not set on runner."
             exit 1
           fi
           mkdir -p "$SDK_DIR/licenses"
@@ -97,36 +251,16 @@ jobs:
           printf "\n33b6a2b64607f11b759f320ef9dff4ae5c47d97a" > "$SDK_DIR/licenses/google-gdk-license"
           printf "\n8403addf88ab4874007e1c1e803602de5622a3ce" > "$SDK_DIR/licenses/android-sdk-arm-dbt-license"
 
-          SDKMANAGER=""
-          if command -v sdkmanager >/dev/null 2>&1; then
-            SDKMANAGER="$(command -v sdkmanager)"
-          elif [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
-            SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
-          else
-            SDKMANAGER="$(find "$SDK_DIR/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
-          fi
-
+          SDKMANAGER="$(find "$SDK_DIR/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
           if [ -n "$SDKMANAGER" ]; then
             yes | "$SDKMANAGER" --licenses >/dev/null || true
             yes | "$SDKMANAGER" "ndk;27.3.13750724" "cmake;3.22.1" "platforms;android-36" "build-tools;36.0.0"
-          else
-            echo "sdkmanager not found on runner; relying on preinstalled SDK and Gradle auto-download."
           fi
 
       - name: Download and extract exact Gradle version from gradle-wrapper.properties
-        id: gradle-setup
         run: |
           PROPS="gradle/wrapper/gradle-wrapper.properties"
-          if [ ! -f "$PROPS" ]; then
-            echo "::error::Missing $PROPS. Cannot determine Gradle version."
-            exit 1
-          fi
           RAW_URL="$(grep -E '^distributionUrl=' "$PROPS" | head -n 1 | cut -d'=' -f2- | sed 's/\\:/:/g' | tr -d '\r')"
-          if [ -z "$RAW_URL" ]; then
-            echo "::error::Invalid or missing distributionUrl in $PROPS."
-            exit 1
-          fi
-          echo "Resolved Gradle distributionUrl: $RAW_URL"
           ZIP_NAME="$(basename "$RAW_URL")"
           EXTRACT_ROOT="$HOME/.gradle/ardroid-ci-gradle"
           mkdir -p "$EXTRACT_ROOT"
@@ -134,87 +268,87 @@ jobs:
           unzip -qo "/tmp/$ZIP_NAME" -d "$EXTRACT_ROOT"
           rm -f "/tmp/$ZIP_NAME"
           GRADLE_BIN="$(find "$EXTRACT_ROOT" -maxdepth 3 -type f -name gradle -path '*/bin/gradle' | head -n 1)"
-          if [ -z "$GRADLE_BIN" ] || [ ! -x "$GRADLE_BIN" ]; then
-            echo "::error::Failed to locate extracted Gradle binary in $EXTRACT_ROOT."
-            exit 1
-          fi
+          [ -x "$GRADLE_BIN" ] || { echo "::error::Missing Gradle binary"; exit 1; }
           echo "GRADLE_BIN=$GRADLE_BIN" >> "$GITHUB_ENV"
-          "$GRADLE_BIN" --version
 
-      - name: Compute monotonic APK versionCode and versionName
-        run: |
-          VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
-          VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
-          echo "ARDROID_VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
-          echo "ARDROID_VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
-          echo "Building versionCode=$VERSION_CODE versionName=$VERSION_NAME"
-
-      - name: Bundle published Bionic jniLibs & Offline SDK Assets (if available)
+      - name: Download & strictly verify Bionic jniLibs + Offline SDK Assets (complete-offline)
+        if: env.ARDROID_BUILD_MODE == 'complete-offline'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           READELF="$SDK_DIR/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-          BIONIC_TAG="$(gh release list --limit 20 --json tagName -q '.[] | select(.tagName | startswith("bionic-esp32-")) | .tagName' | head -n 1 || true)"
-          echo "Resolved Bionic toolchain release tag: ${BIONIC_TAG:-<none>}"
-          BUNDLED_ESP32="false"
-          BUNDLED_ALL_OFFLINE="false"
-          if [ -n "$BIONIC_TAG" ]; then
-            TMP_JNI="/tmp/ci-bionic-jnilibs"
-            mkdir -p "$TMP_JNI" app/src/main/jniLibs/arm64-v8a app/src/main/assets/ardroid_offline
-            for archive in \
-              ardroid-xtensa-esp-elf-jnilibs-arm64.tar.xz \
-              ardroid-riscv32-esp-elf-jnilibs-arm64.tar.xz \
-              ardroid-avr-jnilibs-arm64.tar.xz \
-              ardroid-arm-none-eabi-jnilibs-arm64.tar.xz; do
-              if gh release download "$BIONIC_TAG" -p "$archive" -D "$TMP_JNI" --clobber 2>/dev/null; then
-                tar -xJf "$TMP_JNI/$archive" -C "$TMP_JNI"
-              fi
-            done
-            if [ -d "$TMP_JNI/jniLibs/arm64-v8a" ]; then
-              for sofile in "$TMP_JNI"/jniLibs/arm64-v8a/*.so; do
-                [ -f "$sofile" ] || continue
-                "$READELF" -h -l -d "$sofile" > /tmp/ci-elf-check.txt
-                grep -q "Machine:.*AArch64" /tmp/ci-elf-check.txt
-                grep -q "Type:.*DYN" /tmp/ci-elf-check.txt
-                grep -q "LOAD.*0x4000" /tmp/ci-elf-check.txt
-                if grep -qE "/lib/ld-linux|libc\.so\.6" /tmp/ci-elf-check.txt; then
-                  echo "::error::Refusing desktop glibc ELF in $sofile"
-                  exit 1
-                fi
-                cp "$sofile" app/src/main/jniLibs/arm64-v8a/
-              done
-              if [ -f "app/src/main/jniLibs/arm64-v8a/libxtensa_esp_elf_gpp.so" ]; then
-                BUNDLED_ESP32="true"
-              fi
-              ls -lh app/src/main/jniLibs/arm64-v8a/
-            fi
+          TMP_DL="/tmp/ci-offline-dl"
+          mkdir -p "$TMP_DL" app/src/main/jniLibs/arm64-v8a app/src/main/assets/ardroid_offline
 
-            for offline_asset in \
-              offline_bundle_manifest.json \
-              ardroid-avr-sysroot.tar.xz \
-              ardroid-arm-none-eabi-sysroot.tar.xz \
-              ardroid-xtensa-esp-elf-sysroot.tar.xz \
-              ardroid-riscv32-esp-elf-sysroot.tar.xz \
-              arduino-avr-core.tar.xz \
-              rp2040-core.tar.xz \
-              esp32-core.tar.xz \
-              esp32-libs.tar.xz \
-              esp32s2-libs.tar.xz \
-              esp32s3-libs.tar.xz \
-              esp32c3-libs.tar.xz \
-              esp32c6-libs.tar.xz; do
-              gh release download "$BIONIC_TAG" -p "$offline_asset" -D app/src/main/assets/ardroid_offline --clobber 2>/dev/null || true
-            done
-            if [ -f "app/src/main/assets/ardroid_offline/esp32-core.tar.xz" ] && [ -f "app/src/main/jniLibs/arm64-v8a/libavr_gpp.so" ]; then
-              BUNDLED_ALL_OFFLINE="true"
+          gh release download "$TOOLCHAIN_TAG" -p "SHA256SUMS.txt" -p "bionic-toolchain-manifest.json" -p "offline_bundle_manifest.json" -D "$TMP_DL" --clobber
+
+          JNI_ARCHIVES=(
+            "ardroid-xtensa-esp-elf-jnilibs-arm64.tar.xz"
+            "ardroid-riscv32-esp-elf-jnilibs-arm64.tar.xz"
+            "ardroid-avr-jnilibs-arm64.tar.xz"
+            "ardroid-arm-none-eabi-jnilibs-arm64.tar.xz"
+          )
+          SDK_ARCHIVES=(
+            "ardroid-avr-sysroot.tar.xz"
+            "ardroid-arm-none-eabi-sysroot.tar.xz"
+            "ardroid-xtensa-esp-elf-sysroot.tar.xz"
+            "ardroid-riscv32-esp-elf-sysroot.tar.xz"
+            "arduino-avr-core.tar.xz"
+            "rp2040-core.tar.xz"
+            "esp32-core.tar.xz"
+            "esp32-libs.tar.xz"
+            "esp32s2-libs.tar.xz"
+            "esp32s3-libs.tar.xz"
+            "esp32c3-libs.tar.xz"
+            "esp32c6-libs.tar.xz"
+          )
+
+          for archive in "${JNI_ARCHIVES[@]}" "${SDK_ARCHIVES[@]}"; do
+            gh release download "$TOOLCHAIN_TAG" -p "$archive" -D "$TMP_DL" --clobber
+          done
+
+          (
+            cd "$TMP_DL"
+            grep -E " ($(printf '%s|' "${JNI_ARCHIVES[@]}" "${SDK_ARCHIVES[@]}" | sed 's/|$//'))\$" SHA256SUMS.txt | sha256sum -c -
+          )
+
+          for archive in "${JNI_ARCHIVES[@]}"; do
+            tar -xJf "$TMP_DL/$archive" -C "$TMP_DL"
+          done
+
+          for sofile in "$TMP_DL"/jniLibs/arm64-v8a/*.so; do
+            [ -f "$sofile" ] || { echo "::error::No .so files extracted"; exit 1; }
+            "$READELF" -h -l -d "$sofile" > /tmp/ci-elf-check.txt
+            grep -q "Machine:.*AArch64" /tmp/ci-elf-check.txt
+            grep -q "Type:.*DYN" /tmp/ci-elf-check.txt
+            grep -q "LOAD.*0x4000" /tmp/ci-elf-check.txt
+            if grep -qE "/lib/ld-linux|libc\.so\.6|libstdc\+\+\.so" /tmp/ci-elf-check.txt; then
+              echo "::error::Desktop glibc ELF rejected: $sofile"
+              exit 1
             fi
-            ls -lh app/src/main/assets/ardroid_offline/
-          else
-            echo "::warning::No bionic-esp32-* GitHub Release found yet. Run 'Build ESP32 Bionic Toolchain (Android ARM64)' workflow to bundle all offline compilers & SDKs into the APK."
-          fi
-          echo "ESP32_BIONIC_JNILIBS_BUNDLED=$BUNDLED_ESP32" >> "$GITHUB_ENV"
-          echo "ALL_OFFLINE_SDK_BUNDLED=$BUNDLED_ALL_OFFLINE" >> "$GITHUB_ENV"
+            cp "$sofile" app/src/main/jniLibs/arm64-v8a/
+          done
+
+          REQUIRED_STAGES=(
+            libavr_gpp.so libavr_gcc.so libavr_cc1.so libavr_cc1plus.so libavr_as.so libavr_ld.so libavr_ar.so libavr_objcopy.so
+            libarm_none_eabi_gpp.so libarm_none_eabi_gcc.so libarm_none_eabi_cc1.so libarm_none_eabi_cc1plus.so libarm_none_eabi_as.so libarm_none_eabi_ld.so libarm_none_eabi_ar.so libarm_none_eabi_objcopy.so
+            libxtensa_esp_elf_gpp.so libxtensa_esp_elf_gcc.so libxtensa_esp_elf_cc1.so libxtensa_esp_elf_cc1plus.so libxtensa_esp_elf_as.so libxtensa_esp_elf_ld.so libxtensa_esp_elf_ar.so libxtensa_esp_elf_objcopy.so
+            libxtensa_esp32.so libxtensa_esp32s2.so libxtensa_esp32s3.so
+            libriscv32_esp_elf_gpp.so libriscv32_esp_elf_gcc.so libriscv32_esp_elf_cc1.so libriscv32_esp_elf_cc1plus.so libriscv32_esp_elf_as.so libriscv32_esp_elf_ld.so libriscv32_esp_elf_ar.so libriscv32_esp_elf_objcopy.so
+          )
+          for req_so in "${REQUIRED_STAGES[@]}"; do
+            [ -s "app/src/main/jniLibs/arm64-v8a/$req_so" ] || { echo "::error::Missing required Bionic stage binary: $req_so"; exit 1; }
+          done
+
+          cp "$TMP_DL/offline_bundle_manifest.json" app/src/main/assets/ardroid_offline/offline_bundle_manifest.json
+          for archive in "${SDK_ARCHIVES[@]}"; do
+            cp "$TMP_DL/$archive" "app/src/main/assets/ardroid_offline/$archive"
+          done
+
+      - name: Run pure JVM verification tests
+        run: |
+          "$GRADLE_BIN" :app:testDebugUnitTest --tests "com.example.ArdroidPureUnitTest" --tests "com.example.ExampleUnitTest" --no-daemon --console=plain
 
       - name: Build Debug APK
         id: build
@@ -226,90 +360,105 @@ jobs:
             -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8" \
             -Dorg.gradle.workers.max=2 2>&1 | tee build.log
 
-      - name: Verify Debug APK Package ID, Version & Signing Certificate
+      - name: Verify APK Package ID, Version, Signing Identity & Physical Bundled Contents
         run: |
           APK="app/build/outputs/apk/debug/app-debug.apk"
-          if [ ! -s "$APK" ]; then
-            echo "::error::Missing built APK at $APK"
-            exit 1
-          fi
+          [ -s "$APK" ] || { echo "::error::Missing built APK at $APK"; exit 1; }
           SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           AAPT2="$(find "$SDK_DIR/build-tools" -maxdepth 2 \( -type f -o -type l \) -name aapt2 | sort -V | tail -n 1)"
           APKSIGNER="$(find "$SDK_DIR/build-tools" -maxdepth 2 \( -type f -o -type l \) -name apksigner | sort -V | tail -n 1)"
-          if [ -z "$AAPT2" ] || [ -z "$APKSIGNER" ]; then
-            echo "::error::aapt2 or apksigner not found under $SDK_DIR/build-tools"
-            exit 1
-          fi
+          READELF="$SDK_DIR/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
 
           APP_ID="$(grep -E 'applicationId\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
-          if [ -z "$APP_ID" ]; then
-            echo "::error::Failed to read applicationId from app/build.gradle.kts"
-            exit 1
-          fi
-          echo "ARDROID_APP_ID=$APP_ID" >> "$GITHUB_ENV"
-
-          if ! BADGING_FULL="$("$AAPT2" dump badging "$APK" 2>&1)"; then
-            BADGING_FLAT="$(printf '%s' "$BADGING_FULL" | tr '\n' ' ')"
-            echo "::error::aapt2 dump badging failed: $BADGING_FLAT"
-            exit 1
-          fi
-          BADGING="$(printf '%s\n' "$BADGING_FULL" | head -n 5 | tr -d '\r')"
-          BADGING_FLAT="$(printf '%s' "$BADGING" | tr '\n' ' ')"
+          BADGING="$("$AAPT2" dump badging "$APK" | head -n 5 | tr -d '\r')"
           echo "$BADGING"
+          printf '%s\n' "$BADGING" | grep -q "name='$APP_ID'"
+          printf '%s\n' "$BADGING" | grep -q "versionCode='$ARDROID_VERSION_CODE'"
+          printf '%s\n' "$BADGING" | grep -q "versionName='$ARDROID_VERSION_NAME'"
 
-          if ! printf '%s\n' "$BADGING" | grep -q "name='$APP_ID'"; then
-            echo "::error::APK package ID mismatch. Expected name='$APP_ID'. Got: $BADGING_FLAT"
-            exit 1
-          fi
-          if ! printf '%s\n' "$BADGING" | grep -q "versionCode='$ARDROID_VERSION_CODE'"; then
-            echo "::error::APK versionCode mismatch. Expected versionCode='$ARDROID_VERSION_CODE'. Got: $BADGING_FLAT"
-            exit 1
-          fi
-          if ! printf '%s\n' "$BADGING" | grep -q "versionName='$ARDROID_VERSION_NAME'"; then
-            echo "::error::APK versionName mismatch. Expected versionName='$ARDROID_VERSION_NAME'. Got: $BADGING_FLAT"
-            exit 1
-          fi
-
-          if ! SIG_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK" 2>&1)"; then
-            SIG_FLAT="$(printf '%s' "$SIG_OUT" | tr '\n' ' ')"
-            echo "$SIG_OUT"
-            echo "::error::apksigner verify failed on $APK: $SIG_FLAT"
-            exit 1
-          fi
-          SIG_OUT="$(printf '%s\n' "$SIG_OUT" | tr -d '\r')"
-          SIG_FLAT="$(printf '%s' "$SIG_OUT" | tr '\n' '|')"
+          SIG_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK" 2>&1)"
           echo "$SIG_OUT"
-
           ACTUAL_APK_SHA256="$(printf '%s\n' "$SIG_OUT" | sed -nE 's/.*certificate SHA-256 digest:[[:space:]]*([0-9a-fA-F:]+).*/\1/p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
-          if [ -z "$ACTUAL_APK_SHA256" ] || [ "$ACTUAL_APK_SHA256" != "$DEBUG_CERT_SHA256_HEX" ]; then
-            if ! printf '%s\n' "$SIG_OUT" | grep -iq "$DEBUG_CERT_SHA256_HEX"; then
-              echo "::error::APK signing certificate SHA-256 mismatch. Expected $DEBUG_CERT_SHA256_HEX, got ${ACTUAL_APK_SHA256:-<none>}. apksigner output: $SIG_FLAT"
-              exit 1
-            fi
+          [ "$ACTUAL_APK_SHA256" = "$DEBUG_CERT_SHA256_HEX" ] || { echo "::error::Signing cert mismatch"; exit 1; }
+
+          if [ "$ARDROID_BUILD_MODE" = "complete-offline" ]; then
+            python3 - <<'PY'
+          import hashlib, json, zipfile
+          apk_path = "app/build/outputs/apk/debug/app-debug.apk"
+          required_so = [
+              "lib/arm64-v8a/libardroid_avrcc.so",
+              "lib/arm64-v8a/libardroid_native.so",
+              "lib/arm64-v8a/libavr_gpp.so", "lib/arm64-v8a/libavr_cc1plus.so", "lib/arm64-v8a/libavr_as.so", "lib/arm64-v8a/libavr_ld.so",
+              "lib/arm64-v8a/libarm_none_eabi_gpp.so", "lib/arm64-v8a/libarm_none_eabi_cc1plus.so", "lib/arm64-v8a/libarm_none_eabi_as.so", "lib/arm64-v8a/libarm_none_eabi_ld.so",
+              "lib/arm64-v8a/libxtensa_esp_elf_gpp.so", "lib/arm64-v8a/libxtensa_esp_elf_cc1plus.so", "lib/arm64-v8a/libxtensa_esp_elf_as.so", "lib/arm64-v8a/libxtensa_esp_elf_ld.so",
+              "lib/arm64-v8a/libxtensa_esp32.so", "lib/arm64-v8a/libxtensa_esp32s2.so", "lib/arm64-v8a/libxtensa_esp32s3.so",
+              "lib/arm64-v8a/libriscv32_esp_elf_gpp.so", "lib/arm64-v8a/libriscv32_esp_elf_cc1plus.so", "lib/arm64-v8a/libriscv32_esp_elf_as.so", "lib/arm64-v8a/libriscv32_esp_elf_ld.so",
+          ]
+          with zipfile.ZipFile(apk_path) as z:
+              names = {i.filename: i for i in z.infolist()}
+              for s in required_so:
+                  if s not in names or names[s].file_size <= 0:
+                      raise SystemExit(f"Missing or empty compiler binary inside built APK: {s}")
+              manifest = json.loads(z.read("assets/ardroid_offline/offline_bundle_manifest.json").decode())
+              for item in manifest["archives"]:
+                  ap = "assets/" + item["assetPath"]
+                  if item["kind"] == "PARTITIONS":
+                      for req in item["requiredPaths"]:
+                          p = f"{ap}/{req}"
+                          if p not in names or names[p].file_size <= 0:
+                              raise SystemExit(f"Missing partition CSV in built APK: {p}")
+                  else:
+                      if ap not in names or names[ap].file_size <= 0:
+                          raise SystemExit(f"Manifest entry missing inside built APK: {ap}")
+                      expected_sha = item.get("sha256", "")
+                      if not expected_sha:
+                          raise SystemExit(f"Empty SHA-256 in manifest for {ap}")
+                      actual_sha = hashlib.sha256(z.read(ap)).hexdigest()
+                      if actual_sha.lower() != expected_sha.lower():
+                          raise SystemExit(f"SHA-256 mismatch inside APK for {ap}: {actual_sha} != {expected_sha}")
+          print("VERIFIED: All manifest entries and compiler stages are physically present inside APK.")
+          PY
+            TMP_APK_ELF="/tmp/apk-elf-verify"
+            rm -rf "$TMP_APK_ELF" && mkdir -p "$TMP_APK_ELF"
+            unzip -j -q "$APK" "lib/arm64-v8a/*.so" -d "$TMP_APK_ELF"
+            for f in "$TMP_APK_ELF"/*.so; do
+              "$READELF" -h -l -d "$f" > /tmp/apk-elf.txt
+              grep -q "Machine:.*AArch64" /tmp/apk-elf.txt
+              grep -q "Type:.*DYN" /tmp/apk-elf.txt
+              grep -q "LOAD.*0x4000" /tmp/apk-elf.txt
+              if grep -qE "/lib/ld-linux|libc\.so\.6" /tmp/apk-elf.txt; then
+                echo "::error::Desktop glibc ELF found inside built APK: $f"
+                exit 1
+              fi
+            done
+            rm -rf "$TMP_APK_ELF"
+            BUILD_CLASS="COMPLETE OFFLINE BUILD"
+          else
+            BUILD_CLASS="PARTIAL / DEVELOPMENT BUILD"
           fi
 
           APK_SIZE_BYTES="$(stat -c%s "$APK")"
+          APK_SHA256="$(sha256sum "$APK" | awk '{print $1}')"
+          echo "ARDROID_BUILD_CLASS=$BUILD_CLASS" >> "$GITHUB_ENV"
+          echo "ARDROID_APK_SHA256=$APK_SHA256" >> "$GITHUB_ENV"
           {
-            echo "## ARDROID Debug APK Verified"
+            echo "## ARDROID APK Verification ($BUILD_CLASS)"
             echo "- Package ID: \`$APP_ID\`"
             echo "- versionCode: \`$ARDROID_VERSION_CODE\`"
             echo "- versionName: \`$ARDROID_VERSION_NAME\`"
             echo "- APK Size (bytes): \`$APK_SIZE_BYTES\`"
-            echo "- Keystore Source: \`$DEBUG_KEYSTORE_SOURCE\`"
+            echo "- APK SHA-256: \`$APK_SHA256\`"
             echo "- Signing Cert SHA-256: \`$DEBUG_CERT_SHA256_HEX\`"
-            echo "- ESP32 Bionic jniLibs Bundled: \`${ESP32_BIONIC_JNILIBS_BUNDLED:-false}\`"
-            echo "- Full Offline SDK/Cores Bundled: \`${ALL_OFFLINE_SDK_BUNDLED:-false}\`"
+            echo "- Toolchain Release: \`$TOOLCHAIN_TAG\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report build failure tail to summary
         if: failure() && steps.build.outcome == 'failure'
         run: |
           echo "## ARDROID Debug APK Build Failed" >> "$GITHUB_STEP_SUMMARY"
-          echo "Last 80 lines of build.log:" >> "$GITHUB_STEP_SUMMARY"
           echo '```text' >> "$GITHUB_STEP_SUMMARY"
           tail -n 80 build.log >> "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "::error::Gradle assembleDebug failed. See last 80 lines in job summary."
           tail -n 80 build.log || true
 
       - name: Upload Debug APK Artifact
@@ -322,12 +471,13 @@ jobs:
 
       - name: Publish Debug APK to GitHub Releases
         if: success()
-        continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="debug-r${{ github.run_number }}-a${{ github.run_attempt }}-$(git rev-parse --short HEAD)"
+          PREFIX="offline"
+          [ "$ARDROID_BUILD_MODE" = "dev-partial" ] && PREFIX="dev-partial"
+          TAG="${PREFIX}-r${{ github.run_number }}-a${{ github.run_attempt }}-$(git rev-parse --short HEAD)"
           gh release create "$TAG" app/build/outputs/apk/debug/app-debug.apk \
-            --title "ARDROID Debug v$ARDROID_VERSION_NAME ($ARDROID_VERSION_CODE)" \
-            --notes "Automated debug APK build ($TAG), versionCode=$ARDROID_VERSION_CODE, packageId=$ARDROID_APP_ID." \
+            --title "ARDROID v$ARDROID_VERSION_NAME ($ARDROID_VERSION_CODE) — $ARDROID_BUILD_CLASS" \
+            --notes "Build classification: $ARDROID_BUILD_CLASS | Toolchain release: $TOOLCHAIN_TAG | versionCode=$ARDROID_VERSION_CODE | APK SHA-256=$ARDROID_APK_SHA256" \
             --prerelease

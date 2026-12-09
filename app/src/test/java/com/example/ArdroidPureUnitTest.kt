@@ -1158,4 +1158,86 @@ class ArdroidPureUnitTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun `version properties enforces semantic versionName and monotonic versionCode above r7`() {
+        val propsFile = File("../version.properties").let { if (it.isFile) it else File("version.properties") }
+        assertTrue("Expected version.properties at ${propsFile.absolutePath}", propsFile.isFile)
+        val props = java.util.Properties().apply { propsFile.inputStream().use { load(it) } }
+        val code = props.getProperty("ARDROID_VERSION_CODE")?.toIntOrNull() ?: 0
+        val name = props.getProperty("ARDROID_VERSION_NAME").orEmpty()
+        assertTrue("versionCode ($code) must stay strictly > 107 for r7 upgrade compatibility", code > 107)
+        assertTrue("versionName ($name) must follow semantic MAJOR.MINOR.PATCH format",
+            Regex("""^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$""").matches(name))
+    }
+
+    @Test
+    fun `offline bootstrap preserves extracted resources when sha256 matches and updates on change`() {
+        val tempDir = Files.createTempDirectory("ardroid_upgrade_skip").toFile()
+        try {
+            File(tempDir, "avr/include/avr").apply {
+                mkdirs()
+                File(this, "io.h").writeText("#pragma once\n")
+            }
+            val shaV1 = "abc123def456"
+            OfflineBootstrapManager.recordExtractedArchiveSha256(tempDir, shaV1)
+
+            // Same SHA-256 across APK upgrade -> skip redundant re-extraction
+            assertTrue(
+                OfflineBootstrapManager.shouldSkipArchiveExtraction(
+                    destDir = tempDir,
+                    requiredPaths = listOf("avr/include/avr/io.h"),
+                    expectedSha256 = shaV1,
+                )
+            )
+
+            // Updated SHA-256 in a newer APK -> do not skip, trigger clean re-extraction
+            assertFalse(
+                OfflineBootstrapManager.shouldSkipArchiveExtraction(
+                    destDir = tempDir,
+                    requiredPaths = listOf("avr/include/avr/io.h"),
+                    expectedSha256 = "999888777666",
+                )
+            )
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `ci workflows and offline manifest agree on all mandatory archive and jni stage names`() {
+        val manifest = OfflineBootstrapManager.parseManifest(
+            File("src/main/assets/ardroid_offline/offline_bundle_manifest.json").readText()
+        )
+        val rootDir = File("..").let { if (File(it, ".github/workflows").isDirectory) it else File(".") }
+        val toolchainWf = File(rootDir, ".github/workflows/build-esp32-bionic-toolchain.yml").readText()
+        val apkWf = File(rootDir, ".github/workflows/build-apk.yml").readText()
+
+        // Every .tar.xz declared in offline_bundle_manifest.json must be produced by toolchain CI and verified by APK CI
+        val declaredTarXzs = manifest.archives
+            .map { it.assetPath.substringAfterLast('/') }
+            .filter { it.endsWith(".tar.xz") }
+        assertEquals(12, declaredTarXzs.size)
+        for (tarName in declaredTarXzs) {
+            assertTrue("Toolchain CI missing $tarName", toolchainWf.contains(tarName))
+            assertTrue("APK CI missing $tarName", apkWf.contains(tarName))
+        }
+
+        // All 4 jniLibs Bionic archives must be produced and verified across both workflows
+        for (jniTar in listOf(
+            "ardroid-avr-jnilibs-arm64.tar.xz",
+            "ardroid-arm-none-eabi-jnilibs-arm64.tar.xz",
+            "ardroid-xtensa-esp-elf-jnilibs-arm64.tar.xz",
+            "ardroid-riscv32-esp-elf-jnilibs-arm64.tar.xz",
+        )) {
+            assertTrue("Toolchain CI missing $jniTar", toolchainWf.contains(jniTar))
+            assertTrue("APK CI missing $jniTar", apkWf.contains(jniTar))
+        }
+
+        // Verify fail-closed complete-offline gate and signing key protection are present
+        assertTrue(apkWf.contains("COMPLETE OFFLINE BUILD"))
+        assertTrue(apkWf.contains("PARTIAL / DEVELOPMENT BUILD"))
+        assertTrue(apkWf.contains("Missing DEBUG_KEYSTORE_BASE64 secret"))
+        assertTrue(toolchainWf.contains("workflow_call:"))
+    }
 }

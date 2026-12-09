@@ -74,7 +74,8 @@ class OfflineBootstrapManager(
                 OfflineArchiveKind.LIBRARIES -> {
                     if (!assetFileExists(archive.assetPath)) continue
                     val destDir = File(storage.rootDir, archive.targetSubdir)
-                    val alreadySatisfied = !forceReextract && areRequiredPathsPresent(destDir, archive.requiredPaths)
+                    val alreadySatisfied = !forceReextract &&
+                        shouldSkipArchiveExtraction(destDir, archive.requiredPaths, archive.sha256)
                     if (!alreadySatisfied) {
                         onProgress(basePct, "Extracting ${archive.displayName}...")
                         val res = extractBundledArchive(archive, destDir)
@@ -133,9 +134,13 @@ class OfflineBootstrapManager(
         for (fileName in files) {
             if (!fileName.endsWith(".csv", ignoreCase = true)) continue
             val outFile = File(destDir, fileName)
-            context.assets.open("$assetDir/$fileName").use { input ->
-                outFile.outputStream().use { out -> input.copyTo(out) }
+            val assetBytes = context.assets.open("$assetDir/$fileName").use { it.readBytes() }
+            if (outFile.isFile && outFile.length() == assetBytes.size.toLong() &&
+                outFile.readBytes().contentEquals(assetBytes)
+            ) {
+                continue
             }
+            outFile.writeBytes(assetBytes)
             copied++
         }
         return copied
@@ -155,16 +160,15 @@ class OfflineBootstrapManager(
             context.assets.open(archive.assetPath).use { input ->
                 tempFile.outputStream().use { out -> input.copyTo(out) }
             }
-            if (archive.sha256.isNotBlank()) {
-                val actualSha = storage.computeSha256(tempFile)
-                if (!actualSha.equals(archive.sha256, ignoreCase = true)) {
-                    error("Offline asset SHA-256 mismatch for ${archive.displayName}")
-                }
+            val actualSha = storage.computeSha256(tempFile)
+            if (archive.sha256.isNotBlank() && !actualSha.equals(archive.sha256, ignoreCase = true)) {
+                error("Offline asset SHA-256 mismatch for ${archive.displayName}")
             }
             destDir.deleteRecursively()
             destDir.mkdirs()
             ArchiveExtractor.extract(tempFile, destDir)
             val stripped = stripNonDataElfExecutables(destDir)
+            recordExtractedArchiveSha256(destDir, archive.sha256.ifBlank { actualSha })
             true to stripped
         } finally {
             tempFile.delete()
@@ -642,6 +646,10 @@ class OfflineBootstrapManager(
         const val MANIFEST_ASSET_PATH = "ardroid_offline/offline_bundle_manifest.json"
         private val jsonCodec = Json { ignoreUnknownKeys = true }
 
+        const val ARCHIVE_SHA256_MARKER = ".ardroid_archive_sha256"
+
+        const val ARCHIVE_SHA256_MARKER = ".ardroid_archive_sha256"
+
         fun parseManifest(rawJson: String): OfflineBundleManifest =
             jsonCodec.decodeFromString(rawJson)
 
@@ -654,6 +662,42 @@ class OfflineBootstrapManager(
                     sub.isDirectory && File(sub, rel).exists()
                 }
             }
+        }
+
+        fun recordExtractedArchiveSha256(destDir: File, sha256: String) {
+            if (sha256.isBlank()) return
+            destDir.mkdirs()
+            File(destDir, ARCHIVE_SHA256_MARKER).writeText(sha256.trim().lowercase() + "\n")
+        }
+
+        fun shouldSkipArchiveExtraction(
+            destDir: File,
+            requiredPaths: List<String>,
+            expectedSha256: String,
+        ): Boolean {
+            if (!areRequiredPathsPresent(destDir, requiredPaths)) return false
+            if (expectedSha256.isBlank()) return true
+            val marker = File(destDir, ARCHIVE_SHA256_MARKER)
+            if (!marker.isFile) return false
+            return marker.readText().trim().equals(expectedSha256.trim(), ignoreCase = true)
+        }
+
+        fun recordExtractedArchiveSha256(destDir: File, sha256: String) {
+            if (sha256.isBlank()) return
+            destDir.mkdirs()
+            File(destDir, ARCHIVE_SHA256_MARKER).writeText(sha256.trim().lowercase() + "\n")
+        }
+
+        fun shouldSkipArchiveExtraction(
+            destDir: File,
+            requiredPaths: List<String>,
+            expectedSha256: String,
+        ): Boolean {
+            if (!areRequiredPathsPresent(destDir, requiredPaths)) return false
+            if (expectedSha256.isBlank()) return true
+            val marker = File(destDir, ARCHIVE_SHA256_MARKER)
+            if (!marker.isFile) return false
+            return marker.readText().trim().equals(expectedSha256.trim(), ignoreCase = true)
         }
 
         /**

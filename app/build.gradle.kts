@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.util.Properties
 import javax.inject.Inject
 import org.gradle.process.ExecOperations
 
@@ -16,14 +17,23 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
   ndkVersion = "27.3.13750724"
 
+  val versionPropsFile = rootProject.file("version.properties")
+  val versionProps = Properties().apply {
+    if (versionPropsFile.isFile) {
+      versionPropsFile.inputStream().use { load(it) }
+    }
+  }
+  val defaultVersionCode = versionProps.getProperty("ARDROID_VERSION_CODE")?.toIntOrNull()?.coerceAtLeast(108) ?: 108
+  val defaultVersionName = versionProps.getProperty("ARDROID_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.1.0"
+
   val resolvedVersionCode = providers.gradleProperty("ardroidVersionCode")
     .orElse(providers.environmentVariable("ARDROID_VERSION_CODE"))
-    .map { it.toIntOrNull()?.coerceAtLeast(3) ?: 3 }
-    .getOrElse(3)
+    .map { it.toIntOrNull()?.coerceAtLeast(defaultVersionCode) ?: defaultVersionCode }
+    .getOrElse(defaultVersionCode)
   val resolvedVersionName = providers.gradleProperty("ardroidVersionName")
     .orElse(providers.environmentVariable("ARDROID_VERSION_NAME"))
-    .map { it.ifBlank { "1.0.3" } }
-    .getOrElse("1.0.3")
+    .map { it.ifBlank { defaultVersionName } }
+    .getOrElse(defaultVersionName)
 
   defaultConfig {
     applicationId = "com.aistudio.ardroid.izvgxd"
