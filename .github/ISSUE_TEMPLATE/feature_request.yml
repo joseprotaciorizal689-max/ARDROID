@@ -1,0 +1,17 @@
+name: Feature Request
+description: Propose a new board core, compiler capability, editor workflow, or USB protocol enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature Summary
+      placeholder: Describe the enhancement and why it helps on Android.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Target Platform / Subsystem
+      placeholder: e.g., ESP32-C6 RISC-V toolchain, Serial Plotter, Board Manager, Editor

@@ -50,6 +50,13 @@ data class Api36ExecutionPocReport(
     val rawTranscript: String,
 )
 
+data class TargetSysrootLayout(
+    val rootDir: File,
+    val includeDirs: List<File>,
+    val libDirs: List<File>,
+    val crtObjects: Map<String, File>,
+)
+
 class ToolchainManager(
     private val context: Context,
     private val toolchainDao: InstalledToolchainDao,
@@ -228,37 +235,39 @@ class ToolchainManager(
 
             tc.id == "esp32:xtensa-esp32-elf-gcc" -> {
                 if (!hasEsp32Core) missing.add("esp32:esp32 board core")
-                if (findChipSdkDir("esp32s3", null) == null) missing.add("esp32s3-libs SDK")
+                val hasAnyXtensaLibs = listOf("esp32s3", "esp32", "esp32s2").any { findChipSdkDir(it, null) != null }
+                if (!hasAnyXtensaLibs) missing.add("esp32s3-libs / esp32-libs SDK")
                 if (resolvedFile != null) {
                     val toolDirs = buildToolSiblingDirs(resolvedFile, searchDirs)
                     if (findExecutableBinary("xtensa-esp32s3-elf-gcc", toolDirs) == null &&
-                        findExecutableBinary("xtensa-esp-elf-gcc", toolDirs) == null
+                        findExecutableBinary("xtensa-esp-elf-gcc", toolDirs) == null &&
+                        resolveCompanionInternalTool(resolvedFile, "gcc", customDirs = toolDirs) == null
                     ) {
                         missing.add("xtensa C compiler (gcc)")
                     }
                     if (findExecutableBinary("xtensa-esp32s3-elf-gcc-ar", toolDirs) == null &&
                         findExecutableBinary("xtensa-esp-elf-gcc-ar", toolDirs) == null &&
                         findExecutableBinary("xtensa-esp32s3-elf-ar", toolDirs) == null &&
-                        findExecutableBinary("xtensa-esp-elf-ar", toolDirs) == null
+                        findExecutableBinary("xtensa-esp-elf-ar", toolDirs) == null &&
+                        resolveCompanionInternalTool(resolvedFile, "ar", customDirs = toolDirs) == null
                     ) {
                         missing.add("xtensa archiver (ar)")
                     }
-                    if (findCompanionInternalTool("cc1plus", "xtensa_esp_elf_cc1plus", toolDirs) == null) {
+                    if (resolveCompanionInternalTool(resolvedFile, "cc1plus", customDirs = toolDirs) == null) {
                         missing.add("cc1plus backend")
                     }
-                    if (findCompanionInternalTool("as", "xtensa_esp_elf_as", toolDirs) == null &&
-                        findExecutableBinary("xtensa-esp-elf-as", toolDirs) == null &&
-                        findExecutableBinary("xtensa-esp32s3-elf-as", toolDirs) == null
-                    ) {
+                    if (resolveCompanionInternalTool(resolvedFile, "as", customDirs = toolDirs) == null) {
                         missing.add("xtensa assembler (as)")
                     }
-                    if (findCompanionInternalTool("ld", "xtensa_esp_elf_ld", toolDirs) == null &&
-                        findExecutableBinary("xtensa-esp-elf-ld", toolDirs) == null &&
-                        findExecutableBinary("xtensa-esp32s3-elf-ld", toolDirs) == null
-                    ) {
+                    if (resolveCompanionInternalTool(resolvedFile, "ld", customDirs = toolDirs) == null) {
                         missing.add("xtensa linker (ld)")
                     }
-                    if (resolvedFile.name.contains("xtensa-esp-elf", ignoreCase = true) &&
+                    if (isJniPackagedBinary(resolvedFile) &&
+                        discoverTargetSysroot(resolvedFile, listOf("xtensa-esp-elf", "xtensa-esp32s3-elf", "xtensa-esp32-elf")) == null
+                    ) {
+                        missing.add("xtensa target sysroot headers & CRT")
+                    }
+                    if (isXtensaUnifiedBinary(resolvedFile) &&
                         resolveDynConfigPlugin("esp32s3", "", resolvedFile.parentFile) == null
                     ) {
                         missing.add("xtensa_esp32s3.so plugin")
@@ -273,8 +282,30 @@ class ToolchainManager(
                 }
                 if (resolvedFile != null) {
                     val toolDirs = buildToolSiblingDirs(resolvedFile, searchDirs)
-                    if (findExecutableBinary("riscv32-esp-elf-gcc", toolDirs) == null) {
+                    if (findExecutableBinary("riscv32-esp-elf-gcc", toolDirs) == null &&
+                        resolveCompanionInternalTool(resolvedFile, "gcc", customDirs = toolDirs) == null
+                    ) {
                         missing.add("riscv32-esp-elf-gcc")
+                    }
+                    if (findExecutableBinary("riscv32-esp-elf-gcc-ar", toolDirs) == null &&
+                        findExecutableBinary("riscv32-esp-elf-ar", toolDirs) == null &&
+                        resolveCompanionInternalTool(resolvedFile, "ar", customDirs = toolDirs) == null
+                    ) {
+                        missing.add("riscv32 archiver (ar)")
+                    }
+                    if (resolveCompanionInternalTool(resolvedFile, "cc1plus", customDirs = toolDirs) == null) {
+                        missing.add("cc1plus backend")
+                    }
+                    if (resolveCompanionInternalTool(resolvedFile, "as", customDirs = toolDirs) == null) {
+                        missing.add("riscv32 assembler (as)")
+                    }
+                    if (resolveCompanionInternalTool(resolvedFile, "ld", customDirs = toolDirs) == null) {
+                        missing.add("riscv32 linker (ld)")
+                    }
+                    if (isJniPackagedBinary(resolvedFile) &&
+                        discoverTargetSysroot(resolvedFile, listOf("riscv32-esp-elf")) == null
+                    ) {
+                        missing.add("riscv32 target sysroot headers & CRT")
                     }
                 }
             }
@@ -309,20 +340,53 @@ class ToolchainManager(
         addAll(searchDirs)
     }.distinct()
 
-    private fun findCompanionInternalTool(rawName: String, jniAliasBase: String, dirs: List<File>): File? {
-        val jniName = "lib${jniAliasBase}.so"
+    fun resolveCompanionInternalTool(
+        compilerExec: File,
+        rawName: String,
+        customToolchainDir: String = "",
+        customDirs: List<File>? = null,
+    ): File? {
+        val dirs = customDirs ?: buildToolSiblingDirs(compilerExec, buildSearchDirs(customToolchainDir))
+        val jniAliases = companionToolCandidates(compilerExec.name, rawName)
+        return findCompanionInternalTool(rawName, jniAliases, dirs)
+    }
+
+    private fun findCompanionInternalTool(
+        rawName: String,
+        candidates: List<String>,
+        dirs: List<File>,
+    ): File? {
+        val allNames = (listOf(rawName) + candidates).distinct()
         for (dir in dirs) {
             if (!dir.exists()) continue
-            val direct = File(dir, rawName)
-            if (direct.isFile) return direct
-            val jni = File(dir, jniName)
-            if (jni.isFile) return jni
-            val nested = dir.walkTopDown().maxDepth(6).firstOrNull {
-                it.isFile && (it.name == rawName || it.name == jniName)
+            for (name in allNames) {
+                val direct = File(dir, name)
+                if (direct.isFile) return direct
+                val binSub = File(dir, "bin/$name")
+                if (binSub.isFile) return binSub
+            }
+            val nested = dir.walkTopDown().maxDepth(6).firstOrNull { f ->
+                f.isFile && f.name in allNames
             }
             if (nested != null) return nested
         }
         return null
+    }
+
+    fun discoverTargetSysroot(
+        compilerExec: File,
+        targetTriples: List<String>,
+        customToolchainDir: String = "",
+        mcuMultilibHints: List<String> = emptyList(),
+    ): TargetSysrootLayout? {
+        val candidateRoots = buildList {
+            compilerExec.parentFile?.parentFile?.let { add(it) }
+            if (customToolchainDir.isNotBlank()) add(File(customToolchainDir))
+            storage.toolchainsDir.listFiles()?.filter { it.isDirectory }?.forEach { add(it) }
+            storage.packagesDir.listFiles()?.filter { it.isDirectory }?.forEach { add(it) }
+        }.distinct()
+
+        return inspectSysrootRoots(candidateRoots, targetTriples, mcuMultilibHints)
     }
 
     fun resolveDynConfigPlugin(mcu: String, customToolchainDir: String = "", compilerDir: File? = null): File? {
@@ -744,7 +808,7 @@ class ToolchainManager(
     }
 
     private fun findExecutableBinary(toolName: String, searchDirs: List<File>): File? {
-        val jniMappedName = "lib${toolName.replace('-', '_').replace('+', 'p')}.so"
+        val jniMappedName = toJniLibName(toolName)
         for (dir in searchDirs) {
             if (!dir.exists()) continue
             val direct = File(dir, toolName)
@@ -829,6 +893,122 @@ class ToolchainManager(
     )
 
     companion object {
+        fun toJniLibName(toolName: String): String =
+            "lib${toolName.replace('-', '_').replace('+', 'p')}.so"
+
+        fun isJniPackagedBinary(file: File): Boolean =
+            file.name.startsWith("lib") && file.name.endsWith(".so")
+
+        fun isXtensaUnifiedBinary(file: File): Boolean {
+            val n = file.name.lowercase()
+            return n.contains("xtensa-esp-elf") || n.contains("xtensa_esp_elf") ||
+                n.contains("xtensa-esp32s3-elf") || n.contains("xtensa_esp32s3_elf")
+        }
+
+        fun companionToolCandidates(compilerExecName: String, targetSuffix: String): List<String> {
+            val isJni = compilerExecName.startsWith("lib") && compilerExecName.endsWith(".so")
+            val normalizedBase = if (isJni) {
+                compilerExecName.removePrefix("lib").removeSuffix(".so")
+            } else {
+                compilerExecName
+            }
+            val basePrefix = when {
+                normalizedBase.endsWith("_gpp") -> normalizedBase.removeSuffix("gpp")
+                normalizedBase.endsWith("_gcc") -> normalizedBase.removeSuffix("gcc")
+                normalizedBase.endsWith("-g++") -> normalizedBase.removeSuffix("g++")
+                normalizedBase.endsWith("-gcc") -> normalizedBase.removeSuffix("gcc")
+                else -> normalizedBase.substringBeforeLast('-', normalizedBase.substringBeforeLast('_', normalizedBase)) +
+                    if (isJni) "_" else "-"
+            }
+            val hyphenPrefix = basePrefix.replace('_', '-')
+            val hyphenTool = "$hyphenPrefix$targetSuffix"
+            val jniTool = toJniLibName(hyphenTool)
+            return listOf(hyphenTool, jniTool).distinct()
+        }
+
+        /**
+         * Pure helper inspecting extracted GCC sysroot directory trees (executable-free headers + static .a/CRT files).
+         */
+        fun inspectSysrootRoots(
+            candidateRoots: List<File>,
+            targetTriples: List<String>,
+            mcuMultilibHints: List<String> = emptyList(),
+        ): TargetSysrootLayout? {
+            for (searchRoot in candidateRoots) {
+                if (!searchRoot.isDirectory) continue
+                val expandedRoots = buildList {
+                    add(searchRoot)
+                    searchRoot.listFiles()?.filter { it.isDirectory }?.forEach { sub ->
+                        add(sub)
+                        if (sub.name.endsWith("-sysroot", ignoreCase = true) ||
+                            sub.name.contains("esp-elf", ignoreCase = true)
+                        ) {
+                            sub.listFiles()?.filter { it.isDirectory }?.forEach { nested -> add(nested) }
+                        }
+                    }
+                }.distinct()
+
+                for (root in expandedRoots) {
+                    val matchedTriple = targetTriples.firstOrNull { triple ->
+                        File(root, "$triple/include").isDirectory || File(root, "lib/gcc/$triple").isDirectory
+                    } ?: continue
+
+                    val includeDirs = linkedSetOf<File>()
+                    val cppBase = File(root, "$matchedTriple/include/c++")
+                    val rootCppBase = File(root, "include/c++")
+                    val activeCppBase = when {
+                        cppBase.isDirectory -> cppBase
+                        rootCppBase.isDirectory -> rootCppBase
+                        else -> null
+                    }
+                    activeCppBase?.listFiles()?.filter { it.isDirectory }?.sortedByDescending { it.name }?.firstOrNull()?.let { verDir ->
+                        includeDirs.add(verDir)
+                        val targetCppDir = File(verDir, matchedTriple)
+                        if (targetCppDir.isDirectory) includeDirs.add(targetCppDir)
+                        val backwardDir = File(verDir, "backward")
+                        if (backwardDir.isDirectory) includeDirs.add(backwardDir)
+                    }
+
+                    val gccTripleDir = File(root, "lib/gcc/$matchedTriple")
+                    val gccVerDir = gccTripleDir.listFiles()?.filter { it.isDirectory }?.sortedByDescending { it.name }?.firstOrNull()
+                    if (gccVerDir != null) {
+                        File(gccVerDir, "include").takeIf { it.isDirectory }?.let { includeDirs.add(it) }
+                        File(gccVerDir, "include-fixed").takeIf { it.isDirectory }?.let { includeDirs.add(it) }
+                    }
+                    File(root, "$matchedTriple/sys-include").takeIf { it.isDirectory }?.let { includeDirs.add(it) }
+                    File(root, "$matchedTriple/include").takeIf { it.isDirectory }?.let { includeDirs.add(it) }
+
+                    val libDirs = linkedSetOf<File>()
+                    val tripleLibDir = File(root, "$matchedTriple/lib")
+                    for (hint in mcuMultilibHints) {
+                        if (gccVerDir != null) {
+                            File(gccVerDir, hint).takeIf { it.isDirectory }?.let { libDirs.add(it) }
+                        }
+                        File(tripleLibDir, hint).takeIf { it.isDirectory }?.let { libDirs.add(it) }
+                    }
+                    if (gccVerDir != null && gccVerDir.isDirectory) libDirs.add(gccVerDir)
+                    if (tripleLibDir.isDirectory) libDirs.add(tripleLibDir)
+
+                    val crtObjects = linkedMapOf<String, File>()
+                    val crtNames = listOf("crti.o", "crtbegin.o", "crtend.o", "crtn.o", "crt0.o", "crt1-sim.o")
+                    for (name in crtNames) {
+                        val found = libDirs.firstNotNullOfOrNull { d -> File(d, name).takeIf { it.isFile } }
+                        if (found != null) crtObjects[name] = found
+                    }
+
+                    if (includeDirs.isNotEmpty() || libDirs.isNotEmpty()) {
+                        return TargetSysrootLayout(
+                            rootDir = root,
+                            includeDirs = includeDirs.toList(),
+                            libDirs = libDirs.toList(),
+                            crtObjects = crtObjects,
+                        )
+                    }
+                }
+            }
+            return null
+        }
+
         fun canonicalIdFor(id: String): String = when (id) {
             "esp32:esp-x32" -> "esp32:xtensa-esp32-elf-gcc"
             "esp32:esp-rv32" -> "esp32:riscv32-esp-elf-gcc"

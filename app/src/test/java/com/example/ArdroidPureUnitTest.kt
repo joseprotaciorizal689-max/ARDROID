@@ -2,26 +2,56 @@ package com.example
 
 import com.example.ardroid.boardmanager.BoardsTxtParser
 import com.example.ardroid.boardmanager.PackageIndexParser
+import com.example.ardroid.compiler.CompilerEngine
 import com.example.ardroid.compiler.Esp32PartitionBuilder
+import com.example.ardroid.core.model.BoardSpec
 import com.example.ardroid.core.model.PlatformFamily
 import com.example.ardroid.core.model.ToolchainInfo
 import com.example.ardroid.core.model.ToolchainStatus
+import com.example.ardroid.core.model.UsbDriverKind
 import com.example.ardroid.core.nativebridge.ElfInspection
 import com.example.ardroid.core.nativebridge.NativeExecResult
 import com.example.ardroid.editor.CodeEditorEngine
+import com.example.ardroid.serialmonitor.SerialMonitorManager
 import com.example.ardroid.storage.ArchiveExtractor
+import com.example.ardroid.storage.ArdroidDatabase
+import com.example.ardroid.storage.BuildRecordEntity
+import com.example.ardroid.storage.InstalledLibraryEntity
+import com.example.ardroid.storage.InstalledPackageEntity
+import com.example.ardroid.storage.InstalledToolchainEntity
+import com.example.ardroid.storage.ProjectEntity
 import com.example.ardroid.storage.WorkspaceStorageManager
+import com.example.ardroid.toolchain.TargetSysrootLayout
 import com.example.ardroid.toolchain.ToolchainManager
+import com.example.ardroid.uploader.FirmwareUploader
+import com.example.ardroid.usb.SerialReadResult
+import com.example.ardroid.usb.SerialReadStatus
+import com.example.ardroid.usb.SerialTransport
+import com.example.ardroid.usb.UsbPermissionEvent
+import com.example.ardroid.usb.UsbPermissionRequiredException
+import com.example.ardroid.usb.UsbProtocolSupport
+import com.example.ardroid.usb.UsbSerialGateway
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.runBlocking
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorOutputStream
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class ArdroidPureUnitTest {
 
@@ -407,5 +437,482 @@ class ArdroidPureUnitTest {
         } finally {
             tempRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `toolchain manager maps jniLibs companion binaries accurately`() {
+        assertEquals("libavr_gpp.so", ToolchainManager.toJniLibName("avr-g++"))
+        assertEquals("libxtensa_esp_elf_gcc_ar.so", ToolchainManager.toJniLibName("xtensa-esp-elf-gcc-ar"))
+
+        val avrGccCandidates = ToolchainManager.companionToolCandidates("libavr_gpp.so", "gcc")
+        assertTrue(avrGccCandidates.contains("avr-gcc"))
+        assertTrue(avrGccCandidates.contains("libavr_gcc.so"))
+
+        val avrObjcopyCandidates = ToolchainManager.companionToolCandidates("avr-g++", "objcopy")
+        assertTrue(avrObjcopyCandidates.contains("avr-objcopy"))
+        assertTrue(avrObjcopyCandidates.contains("libavr_objcopy.so"))
+
+        val xtensaArCandidates = ToolchainManager.companionToolCandidates("libxtensa_esp_elf_gpp.so", "gcc-ar")
+        assertTrue(xtensaArCandidates.contains("xtensa-esp-elf-gcc-ar"))
+        assertTrue(xtensaArCandidates.contains("libxtensa_esp_elf_gcc_ar.so"))
+
+        assertTrue(ToolchainManager.isXtensaUnifiedBinary(File("/data/app/lib/arm64/libxtensa_esp_elf_gpp.so")))
+        assertTrue(ToolchainManager.isXtensaUnifiedBinary(File("/opt/xtensa/bin/xtensa-esp32s3-elf-g++")))
+    }
+
+    @Test
+    fun `esp32 uploader plans S3 vs classic flash regions and decodes SLIP responses`() {
+        assertEquals(0x0, FirmwareUploader.esp32BootloaderOffsetForMcu("esp32s3"))
+        assertEquals(0x0, FirmwareUploader.esp32BootloaderOffsetForMcu("esp32c3"))
+        assertEquals(0x1000, FirmwareUploader.esp32BootloaderOffsetForMcu("esp32"))
+        assertEquals(0x1000, FirmwareUploader.esp32BootloaderOffsetForMcu("esp32s2"))
+
+        val tempDir = Files.createTempDirectory("ardroid_esp_flash_test").toFile()
+        try {
+            File(tempDir, "Blink.bootloader.bin").writeBytes(byteArrayOf(0xE9.toByte(), 0x01, 0x02))
+            File(tempDir, "Blink.partitions.bin").writeBytes(byteArrayOf(0xAA.toByte(), 0x50, 0x00))
+            File(tempDir, "boot_app0.bin").writeBytes(byteArrayOf(0x01, 0x02))
+            val appBin = File(tempDir, "Blink.bin").apply {
+                writeBytes(byteArrayOf(0xE9.toByte(), 0x04, 0x02, 0x0F))
+            }
+            val s3Board = BoardSpec(
+                id = "esp32:esp32:esp32s3",
+                name = "ESP32-S3 Dev Module",
+                family = PlatformFamily.ESP32,
+                packageId = "esp32:esp32",
+                architecture = "esp32",
+                mcu = "esp32s3",
+                cpuFreqMhz = 240,
+                cores = 2,
+                flashKb = 8192,
+                ramKb = 512,
+                usbSupport = "Native USB",
+                uploadProtocol = "esptool",
+                uploadSpeed = 921600,
+                buildBoard = "ESP32S3_DEV",
+                buildCore = "esp32",
+                buildVariant = "esp32s3",
+                supportedUploadMethods = listOf("esptool"),
+            )
+            val regions = FirmwareUploader.buildEsp32FlashRegions(s3Board, appBin)
+            assertEquals(4, regions.size)
+            assertEquals(0x0, regions[0].offset)
+            assertEquals(0x8000, regions[1].offset)
+            assertEquals(0xE000, regions[2].offset)
+            assertEquals(0x10000, regions[3].offset)
+
+            // SLIP command escaping: payload containing 0xC0 and 0xDB must escape cleanly
+            val cmd = FirmwareUploader.buildSlipCommand(0x03, byteArrayOf(0xC0.toByte(), 0xDB.toByte()))
+            assertEquals(0xC0.toByte(), cmd.first())
+            assertEquals(0xC0.toByte(), cmd.last())
+            val inner = FirmwareUploader.slipUnescape(cmd.copyOfRange(1, cmd.size - 1))
+            assertEquals(0x00.toByte(), inner[0])
+            assertEquals(0x03.toByte(), inner[1])
+            assertEquals(0xC0.toByte(), inner[8])
+            assertEquals(0xDB.toByte(), inner[9])
+
+            // Valid SLIP ROM response frame (dir=1, cmd=0x08, size=2, val=0x20120707, status=0, err=0)
+            val rawResp = byteArrayOf(
+                0x01, 0x08, 0x02, 0x00,
+                0x07, 0x07, 0x12, 0x20,
+                0x00, 0x00,
+            )
+            val parsed = FirmwareUploader.parseSlipResponse(rawResp)
+            assertNotNull(parsed)
+            assertEquals(0x08, parsed!!.command)
+            assertEquals(0, parsed.status)
+            assertEquals(0, parsed.errorCode)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `usb protocol support distinguishes CH9102 CDC ACM from CH340 vendor mode and computes baud registers`() {
+        // CH9102 / CH343 ("USB Single Serial" 1A86:55D4) uses CDC-ACM framing when USB_CLASS_COMM (2) is present
+        assertEquals(
+            UsbDriverKind.CDC_ACM,
+            UsbProtocolSupport.classifyDriver(0x1A86, 0x55D4, listOf(2, 10)),
+        )
+        assertEquals(
+            UsbDriverKind.CDC_ACM,
+            UsbProtocolSupport.classifyDriver(0x1A86, 0x55D4, emptyList()),
+        )
+        // CH340G (1A86:7523) uses vendor-specific 0xFF interface
+        assertEquals(
+            UsbDriverKind.CH340,
+            UsbProtocolSupport.classifyDriver(0x1A86, 0x7523, listOf(255)),
+        )
+        // Espressif Native USB JTAG / Serial & CP210x
+        assertEquals(
+            UsbDriverKind.CDC_ACM,
+            UsbProtocolSupport.classifyDriver(0x303A, 0x1001, listOf(2, 10, 255)),
+        )
+        assertEquals(
+            UsbDriverKind.CP210X,
+            UsbProtocolSupport.classifyDriver(0x10C4, 0xEA60, listOf(255)),
+        )
+
+        for (baud in listOf(9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600)) {
+            val (reg1312, reg0f2c) = UsbProtocolSupport.computeCh340BaudParams(baud)
+            assertTrue("CH340 prescaler bit 7 must be set for $baud", (reg1312 and 0x80) != 0)
+            assertTrue("CH340 offset reg valid for $baud", reg0f2c == 0x0007 || reg0f2c == 0x0008)
+        }
+        assertEquals(0x9F, UsbProtocolSupport.computeCh340ModemControl(dtr = false, rts = false))
+        assertEquals(0xFF, UsbProtocolSupport.computeCh340ModemControl(dtr = true, rts = true))
+        assertEquals(0xC3, UsbProtocolSupport.computeCh340Lcr(dataBits = 8, stopBits = 1, parity = 0))
+    }
+
+    @Test
+    fun `serial monitor stays connected across idle timeouts auto connects on permission and handles detach`() = runBlocking {
+        class FakeTransport(override val deviceId: Int) : SerialTransport {
+            override val deviceName: String = "ESP32-S3 USB Single Serial"
+            override val driverKind: UsbDriverKind = UsbDriverKind.CDC_ACM
+            private val openFlag = AtomicBoolean(true)
+            val rxQueue = ArrayBlockingQueue<SerialReadResult>(32)
+            val payloadQueue = ArrayBlockingQueue<ByteArray>(32)
+
+            override fun configurePort(baudRate: Int, dataBits: Int, stopBits: Int, parity: Int) = Unit
+            override fun setDtrRts(dtr: Boolean, rts: Boolean) = Unit
+            override fun write(data: ByteArray, timeoutMs: Int): Int = data.size
+            override fun read(buffer: ByteArray, timeoutMs: Int): Int = -1
+            override fun readWithStatus(buffer: ByteArray, timeoutMs: Int): SerialReadResult {
+                val res = rxQueue.poll()
+                if (res != null) {
+                    if (res.status == SerialReadStatus.DATA) {
+                        val bytes = payloadQueue.poll() ?: ByteArray(0)
+                        bytes.copyInto(buffer, 0, 0, minOf(bytes.size, buffer.size))
+                        return SerialReadResult(SerialReadStatus.DATA, bytes.size)
+                    }
+                    return res
+                }
+                Thread.sleep(20)
+                return SerialReadResult(SerialReadStatus.TIMEOUT, -1)
+            }
+
+            override fun purgeRx() = Unit
+            override fun isOpen(): Boolean = openFlag.get()
+            override fun close() {
+                openFlag.set(false)
+            }
+        }
+
+        val permissionGranted = AtomicBoolean(false)
+        val attached = AtomicBoolean(true)
+        val openCalls = AtomicInteger(0)
+        val activeTransport = FakeTransport(42)
+
+        val gateway = object : UsbSerialGateway {
+            val permFlow = MutableSharedFlow<UsbPermissionEvent>(extraBufferCapacity = 8)
+            val detachFlow = MutableSharedFlow<Int>(extraBufferCapacity = 8)
+            override val permissionEventsFlow = permFlow.asSharedFlow()
+            override val detachedDeviceIdsFlow = detachFlow.asSharedFlow()
+            override fun hasPermission(deviceId: Int): Boolean = permissionGranted.get()
+            override fun isDeviceAttached(deviceId: Int): Boolean = attached.get()
+            override fun requestPermission(deviceId: Int): Boolean = permissionGranted.get()
+            override fun openConnection(deviceId: Int, baudRate: Int): Result<SerialTransport> {
+                if (!permissionGranted.get()) {
+                    return Result.failure(UsbPermissionRequiredException(deviceId, "ESP32-S3", "Needs permission"))
+                }
+                openCalls.incrementAndGet()
+                return Result.success(activeTransport)
+            }
+        }
+
+        val monitor = SerialMonitorManager(gateway)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            // 1. First connect prompts permission and queues pending auto-connect
+            monitor.connect(42, 115200, scope)
+            assertFalse(monitor.connectedFlow.value)
+            assertEquals(0, openCalls.get())
+
+            // 2. Grant USB permission -> auto-connects without requiring second tap
+            permissionGranted.set(true)
+            gateway.permFlow.emit(UsbPermissionEvent(42, "ESP32-S3", granted = true))
+            val deadline = System.currentTimeMillis() + 1500L
+            while (!monitor.connectedFlow.value && System.currentTimeMillis() < deadline) {
+                Thread.sleep(15)
+            }
+            assertTrue("Expected auto-connect after permission grant", monitor.connectedFlow.value)
+
+            // 3. Emit 6 idle bulkTransfer -1 timeouts -> must NOT self-disconnect
+            repeat(6) {
+                activeTransport.rxQueue.offer(SerialReadResult(SerialReadStatus.TIMEOUT, -1))
+            }
+            Thread.sleep(120)
+            assertTrue("Idle USB timeouts must preserve serial connection", monitor.connectedFlow.value)
+
+            // 4. Receive serial line -> appears in monitor output
+            val lineBytes = "NeoPixel ready!\r\n".toByteArray()
+            activeTransport.payloadQueue.offer(lineBytes)
+            activeTransport.rxQueue.offer(SerialReadResult(SerialReadStatus.DATA, lineBytes.size))
+            val rxDeadline = System.currentTimeMillis() + 1500L
+            while (monitor.messagesFlow.value.none { it.text == "NeoPixel ready!" } && System.currentTimeMillis() < rxDeadline) {
+                Thread.sleep(15)
+            }
+            assertTrue(monitor.messagesFlow.value.any { it.text == "NeoPixel ready!" })
+
+            // 5. Detach event disconnects cleanly
+            attached.set(false)
+            gateway.detachFlow.emit(42)
+            val detachDeadline = System.currentTimeMillis() + 1500L
+            while (monitor.connectedFlow.value && System.currentTimeMillis() < detachDeadline) {
+                Thread.sleep(15)
+            }
+            assertFalse(monitor.connectedFlow.value)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `package index parser preserves all selectable core versions sorted descending`() {
+        val multiVerJson = """
+            {
+              "packages": [
+                {
+                  "name": "esp32",
+                  "maintainer": "Espressif Systems",
+                  "platforms": [
+                    {
+                      "name": "esp32",
+                      "architecture": "esp32",
+                      "version": "2.0.17",
+                      "url": "https://example.com/esp32-2.0.17.zip",
+                      "size": "42000000",
+                      "boards": [{"name": "ESP32S3 Dev Module"}],
+                      "toolsDependencies": [{"name": "esp-x32", "version": "2321"}]
+                    },
+                    {
+                      "name": "esp32",
+                      "architecture": "esp32",
+                      "version": "3.1.1",
+                      "url": "https://example.com/esp32-3.1.1.zip",
+                      "size": "61000000",
+                      "boards": [{"name": "ESP32S3 Dev Module"}, {"name": "ESP32C6 Dev Module"}],
+                      "toolsDependencies": [{"name": "esp-x32", "version": "2512"}]
+                    },
+                    {
+                      "name": "esp32",
+                      "architecture": "esp32",
+                      "version": "3.0.7",
+                      "url": "https://example.com/esp32-3.0.7.zip",
+                      "size": "55000000",
+                      "boards": [{"name": "ESP32S3 Dev Module"}],
+                      "toolsDependencies": [{"name": "esp-x32", "version": "2405"}]
+                    }
+                  ],
+                  "tools": [
+                    {
+                      "name": "esp-x32",
+                      "version": "2321",
+                      "systems": [{"host": "aarch64-linux-gnu", "url": "https://example.com/x32-2321.tar.gz", "size": "200000000"}]
+                    },
+                    {
+                      "name": "esp-x32",
+                      "version": "2512",
+                      "systems": [{"host": "aarch64-linux-gnu", "url": "https://example.com/x32-2512.tar.gz", "size": "250000000"}]
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = PackageIndexParser.parse(multiVerJson, "package_esp32_index.json")
+        assertEquals(1, parsed.packages.size)
+        val pkg = parsed.packages.first()
+        assertEquals("3.1.1", pkg.version)
+        assertEquals(listOf("3.1.1", "3.0.7", "2.0.17"), pkg.availableVersions.map { it.version })
+        assertTrue(parsed.versionedTools.containsKey("esp32:esp-x32@2321"))
+        assertTrue(parsed.versionedTools.containsKey("esp32:esp-x32@2512"))
+    }
+
+    @Test
+    fun `toolchain manager discovers Bionic direct stages and RISC-V Xtensa sysroot trees`() {
+        val tempRoot = Files.createTempDirectory("ardroid_sysroot_test").toFile()
+        try {
+            val sysRoot = File(tempRoot, "riscv32-esp-elf-sysroot")
+            File(sysRoot, "riscv32-esp-elf/include/c++/15.2.0/riscv32-esp-elf").mkdirs()
+            File(sysRoot, "riscv32-esp-elf/include/c++/15.2.0/backward").mkdirs()
+            File(sysRoot, "lib/gcc/riscv32-esp-elf/15.2.0/include").mkdirs()
+            File(sysRoot, "lib/gcc/riscv32-esp-elf/15.2.0/rv32imc/ilp32").apply {
+                mkdirs()
+                File(this, "crtbegin.o").writeBytes(byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()))
+                File(this, "crtend.o").writeBytes(byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()))
+            }
+            File(sysRoot, "riscv32-esp-elf/lib/rv32imc/ilp32").apply {
+                mkdirs()
+                File(this, "crt0.o").writeBytes(byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()))
+            }
+
+            val discovered = ToolchainManager.inspectSysrootRoots(
+                candidateRoots = listOf(tempRoot),
+                targetTriples = listOf("riscv32-esp-elf"),
+                mcuMultilibHints = listOf("rv32imc/ilp32", "esp32c3"),
+            )
+            assertNotNull(discovered)
+            assertEquals(sysRoot.canonicalFile, discovered!!.rootDir.canonicalFile)
+            assertTrue(discovered.includeDirs.any { it.endsWith(File("riscv32-esp-elf/include/c++/15.2.0")) })
+            assertTrue(discovered.includeDirs.any { it.endsWith(File("lib/gcc/riscv32-esp-elf/15.2.0/include")) })
+            assertTrue(discovered.crtObjects.containsKey("crtbegin.o"))
+            assertTrue(discovered.crtObjects.containsKey("crt0.o"))
+
+            val rvCc1Plus = ToolchainManager.companionToolCandidates("libriscv32_esp_elf_gpp.so", "cc1plus")
+            assertTrue(rvCc1Plus.contains("riscv32-esp-elf-cc1plus"))
+            assertTrue(rvCc1Plus.contains("libriscv32_esp_elf_cc1plus.so"))
+
+            val xtLd = ToolchainManager.companionToolCandidates("libxtensa_esp_elf_gpp.so", "ld")
+            assertTrue(xtLd.contains("xtensa-esp-elf-ld"))
+            assertTrue(xtLd.contains("libxtensa_esp_elf_ld.so"))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `compiler engine splits flags cleanly for direct Bionic cc1plus as and ld stages`() {
+        val tempRoot = Files.createTempDirectory("ardroid_stage_flags").toFile()
+        try {
+            val definesFile = File(tempRoot, "defines").apply {
+                writeText("-DESP32=ESP32 -DARDUINO_BOARD=\"ESP32S3_DEV\" -MMD -MF /tmp/out.d\n")
+            }
+            val sdkDir = File(tempRoot, "sdk").apply { mkdirs() }
+            val sysrootDir = File(tempRoot, "sysroot").apply { mkdirs() }
+            val incDir = File(sysrootDir, "xtensa-esp-elf/include").apply { mkdirs() }
+            val libDir = File(sysrootDir, "xtensa-esp-elf/lib/esp32s3").apply { mkdirs() }
+            val crtBegin = File(libDir, "crtbegin.o").apply { writeBytes(byteArrayOf(1, 2)) }
+            val crtEnd = File(libDir, "crtend.o").apply { writeBytes(byteArrayOf(1, 2)) }
+
+            val expanded = CompilerEngine.expandResponseArgs(
+                listOf("@${definesFile.absolutePath}", "-mlongcalls", "-Wl,--gc-sections,-EL", "-c")
+            )
+            assertTrue(expanded.contains("-DESP32=ESP32"))
+            assertTrue(expanded.contains("-DARDUINO_BOARD=ESP32S3_DEV"))
+
+            val cc1Flags = CompilerEngine.filterFlagsForCc1(expanded)
+            assertTrue(cc1Flags.contains("-DESP32=ESP32"))
+            assertFalse(cc1Flags.contains("-c"))
+            assertFalse(cc1Flags.contains("-MMD"))
+            assertFalse(cc1Flags.contains("-MF"))
+            assertFalse(cc1Flags.contains("/tmp/out.d"))
+            assertFalse(cc1Flags.any { it.startsWith("-Wl,") })
+
+            val xtAsFlags = CompilerEngine.extractAsFlags(expanded, isRiscV = false)
+            assertTrue(xtAsFlags.contains("--longcalls"))
+
+            val rvAsFlags = CompilerEngine.extractAsFlags(
+                listOf("-march=rv32imc_zicsr_zifencei", "-mabi=ilp32", "-Wa,-mno-relax"),
+                isRiscV = true,
+            )
+            assertEquals(listOf("-march=rv32imc_zicsr_zifencei", "-mabi=ilp32", "-mno-relax"), rvAsFlags)
+
+            val ldArgs = CompilerEngine.buildDirectLdArgs(
+                ldExec = File("/data/app/lib/arm64/libxtensa_esp_elf_ld.so"),
+                elfFile = File(tempRoot, "NeoPixel.elf"),
+                mapFile = File(tempRoot, "NeoPixel.map"),
+                sdkDir = sdkDir,
+                memoryType = "qio_qspi",
+                sysroot = TargetSysrootLayout(
+                    rootDir = sysrootDir,
+                    includeDirs = listOf(incDir),
+                    libDirs = listOf(libDir),
+                    crtObjects = mapOf("crtbegin.o" to crtBegin, "crtend.o" to crtEnd),
+                ),
+                expandedLdFlags = CompilerEngine.splitLinkArgsFromDriverFlags(listOf("-Wl,--gc-sections", "-Os", "-Tsections.ld")),
+                expandedLdLibs = listOf("-lhal", "-lesp_system"),
+                objectFiles = listOf(File(tempRoot, "NeoPixel.o")),
+                coreArchiveOrObjects = listOf(File(tempRoot, "core.a")),
+            )
+            assertTrue(ldArgs.contains("--gc-sections"))
+            assertTrue(ldArgs.contains("-Tsections.ld"))
+            assertTrue(ldArgs.contains("--start-group"))
+            assertTrue(ldArgs.contains("-lstdc++"))
+            assertTrue(ldArgs.contains("-lgcc"))
+            assertFalse(ldArgs.contains("-Os"))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `esp32 devkit s3 and c3 sysroot multilib discovery and flash offsets stay aligned`() {
+        val tempRoot = Files.createTempDirectory("ardroid_multichip_sysroot").toFile()
+        try {
+            // Xtensa unified sysroot hosting both esp32 and esp32s3 multilib directories
+            val xtSysroot = File(tempRoot, "xtensa-esp-elf-sysroot")
+            File(xtSysroot, "xtensa-esp-elf/include/c++/15.2.0/xtensa-esp-elf").mkdirs()
+            File(xtSysroot, "lib/gcc/xtensa-esp-elf/15.2.0/include").mkdirs()
+            File(xtSysroot, "lib/gcc/xtensa-esp-elf/15.2.0/esp32").apply {
+                mkdirs()
+                File(this, "crtbegin.o").writeBytes(byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()))
+            }
+            File(xtSysroot, "lib/gcc/xtensa-esp-elf/15.2.0/esp32s3").apply {
+                mkdirs()
+                File(this, "crtbegin.o").writeBytes(byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()))
+            }
+
+            // RISC-V sysroot hosting esp32c3 rv32imc/ilp32 multilib
+            val rvSysroot = File(tempRoot, "riscv32-esp-elf-sysroot")
+            File(rvSysroot, "riscv32-esp-elf/include/c++/15.2.0/riscv32-esp-elf").mkdirs()
+            File(rvSysroot, "lib/gcc/riscv32-esp-elf/15.2.0/rv32imc/ilp32").apply {
+                mkdirs()
+                File(this, "crtbegin.o").writeBytes(byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()))
+            }
+
+            val esp32Layout = ToolchainManager.inspectSysrootRoots(
+                candidateRoots = listOf(tempRoot),
+                targetTriples = listOf("xtensa-esp-elf"),
+                mcuMultilibHints = listOf("esp32"),
+            )
+            assertNotNull(esp32Layout)
+            assertTrue(esp32Layout!!.libDirs.first().endsWith(File("esp32")))
+            assertEquals(0x1000, FirmwareUploader.esp32BootloaderOffsetForMcu("esp32"))
+
+            val s3Layout = ToolchainManager.inspectSysrootRoots(
+                candidateRoots = listOf(tempRoot),
+                targetTriples = listOf("xtensa-esp-elf"),
+                mcuMultilibHints = listOf("esp32s3"),
+            )
+            assertNotNull(s3Layout)
+            assertTrue(s3Layout!!.libDirs.first().endsWith(File("esp32s3")))
+            assertEquals(0x0, FirmwareUploader.esp32BootloaderOffsetForMcu("esp32s3"))
+
+            val c3Layout = ToolchainManager.inspectSysrootRoots(
+                candidateRoots = listOf(tempRoot),
+                targetTriples = listOf("riscv32-esp-elf"),
+                mcuMultilibHints = listOf("rv32imc/ilp32", "esp32c3"),
+            )
+            assertNotNull(c3Layout)
+            assertTrue(c3Layout!!.libDirs.first().endsWith(File("rv32imc/ilp32")))
+            assertEquals(0x0, FirmwareUploader.esp32BootloaderOffsetForMcu("esp32c3"))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `ardroid room database impl and dao schema remain compatible for apk upgrades`() {
+        val implClass = Class.forName("com.example.ardroid.storage.ArdroidDatabase_Impl")
+        assertTrue(ArdroidDatabase::class.java.isAssignableFrom(implClass))
+        val daoMethods = ArdroidDatabase::class.java.methods.map { it.name }.toSet()
+        assertTrue(daoMethods.contains("projectDao"))
+        assertTrue(daoMethods.contains("installedPackageDao"))
+        assertTrue(daoMethods.contains("installedLibraryDao"))
+        assertTrue(daoMethods.contains("installedToolchainDao"))
+        assertTrue(daoMethods.contains("buildRecordDao"))
+
+        // Instantiate entities with canonical defaults to confirm backward-compatible v1 field layout
+        val proj = ProjectEntity(
+            id = "p1",
+            name = "NeoPixel",
+            rootPath = "/tmp/p1",
+            platformFamily = "ESP32",
+            buildSystem = "ARDUINO_SKETCH",
+            targetBoardId = "esp32:esp32:esp32s3",
+            activeFileRelativePath = "NeoPixel.ino",
+        )
+        assertEquals("", proj.customBuildFlags)
     }
 }

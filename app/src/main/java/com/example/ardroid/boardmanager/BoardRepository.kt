@@ -1,6 +1,7 @@
 package com.example.ardroid.boardmanager
 
 import com.example.ardroid.core.model.BoardPackageInfo
+import com.example.ardroid.core.model.BoardPackageVersion
 import com.example.ardroid.core.model.BoardSpec
 import com.example.ardroid.core.model.PlatformFamily
 import com.example.ardroid.core.model.ToolchainInfo
@@ -40,6 +41,8 @@ class BoardRepository(
     private val _indexToolchains = MutableStateFlow<List<ToolchainInfo>>(emptyList())
     val indexToolchainsFlow: StateFlow<List<ToolchainInfo>> = _indexToolchains.asStateFlow()
 
+    private val versionedIndexToolchains = linkedMapOf<String, ToolchainInfo>()
+
     private val _esp32MissingChipLibs = MutableStateFlow<List<String>>(emptyList())
     val esp32MissingChipLibsFlow: StateFlow<List<String>> = _esp32MissingChipLibs.asStateFlow()
 
@@ -59,17 +62,32 @@ class BoardRepository(
         defaultManifestPackages().forEach { aggregatedPackages[it.packageId] = it }
 
         val aggregatedTools = linkedMapOf<String, ToolchainInfo>()
+        versionedIndexToolchains.clear()
         val cacheFiles = storage.indexesDir.listFiles()?.filter { it.name.endsWith(".json") }.orEmpty()
         for (cacheFile in cacheFiles) {
             runCatching {
                 val parsed = PackageIndexParser.parse(cacheFile.readText(), cacheFile.name)
                 parsed.packages.forEach { pkg -> aggregatedPackages[pkg.packageId] = pkg }
                 parsed.tools.forEach { t -> aggregatedTools[t.id] = t }
+                versionedIndexToolchains.putAll(parsed.versionedTools)
             }
         }
 
         val finalPackages = aggregatedPackages.values.map { pkg ->
             val inst = installedById[pkg.packageId]
+            val mergedVersions = pkg.availableVersions.ifEmpty {
+                listOf(
+                    BoardPackageVersion(
+                        version = pkg.version,
+                        archiveUrl = pkg.archiveUrl,
+                        archiveSizeBytes = pkg.archiveSizeBytes,
+                        sha256 = pkg.sha256,
+                        requiredTools = pkg.requiredTools,
+                        supportedBoardNames = pkg.supportedBoardNames,
+                        description = pkg.description,
+                    )
+                )
+            }
             if (inst != null) {
                 val hasUpdate = PackageIndexParser.compareVersions(pkg.version, inst.version) > 0
                 pkg.copy(
@@ -77,9 +95,10 @@ class BoardRepository(
                     installedPath = inst.installPath,
                     updateAvailableVersion = if (hasUpdate) pkg.version else null,
                     version = inst.version,
+                    availableVersions = mergedVersions,
                 )
             } else {
-                pkg
+                pkg.copy(availableVersions = mergedVersions)
             }
         }
         _packages.value = finalPackages
@@ -112,9 +131,9 @@ class BoardRepository(
         _esp32MissingChipLibs.value = computeMissingEsp32ChipLibs(installedById.containsKey("esp32:esp32"))
     }
 
-    private fun computeMissingEsp32ChipLibs(esp32CoreInstalled: Boolean): List<String> {
+    private fun computeMissingEsp32ChipLibs(esp32CoreInstalled: Boolean, extraMcus: List<String> = emptyList()): List<String> {
         if (!esp32CoreInstalled) return emptyList()
-        val requiredMcus = listOf("esp32s3", "esp32")
+        val requiredMcus = (listOf("esp32s3", "esp32") + extraMcus.map { it.lowercase() }).distinct()
         return requiredMcus.filter { mcu -> findEsp32SdkDirForMcu(mcu) == null }
             .map { "${it}-libs" }
     }
@@ -155,31 +174,41 @@ class BoardRepository(
 
     suspend fun installOrUpdatePackage(
         pkg: BoardPackageInfo,
+        selectedVersion: BoardPackageVersion? = null,
         onProgress: (Float, String) -> Unit,
     ): Result<InstalledPackageEntity> = withContext(Dispatchers.IO) {
+        val targetVersion = selectedVersion ?: pkg.availableVersions.firstOrNull {
+            if (pkg.updateAvailableVersion != null) it.version == pkg.updateAvailableVersion else true
+        }
+        val resolvedVersion = targetVersion?.version ?: pkg.updateAvailableVersion ?: pkg.version
+        val resolvedArchiveUrl = targetVersion?.archiveUrl?.ifBlank { pkg.archiveUrl } ?: pkg.archiveUrl
+        val resolvedSizeBytes = targetVersion?.archiveSizeBytes?.takeIf { it > 0L } ?: pkg.archiveSizeBytes
+        val resolvedSha256 = targetVersion?.sha256?.ifBlank { pkg.sha256 } ?: pkg.sha256
+        val resolvedRequiredTools = targetVersion?.requiredTools?.ifEmpty { pkg.requiredTools } ?: pkg.requiredTools
+
         if (!storage.isOnline()) {
-            return@withContext Result.failure(IllegalStateException("Internet connection required to download ${pkg.name}"))
+            return@withContext Result.failure(IllegalStateException("Internet connection required to download ${pkg.name} v$resolvedVersion"))
         }
-        if (pkg.archiveUrl.isBlank()) {
-            return@withContext Result.failure(IllegalStateException("Package index has no archive URL; refresh remote indexes first."))
+        if (resolvedArchiveUrl.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Package index has no archive URL for v$resolvedVersion; refresh remote indexes first."))
         }
-        if (!storage.hasMinimumFreeSpace(maxOf(32L * 1024 * 1024, pkg.archiveSizeBytes * 3))) {
+        if (!storage.hasMinimumFreeSpace(maxOf(32L * 1024 * 1024, resolvedSizeBytes * 3))) {
             return@withContext Result.failure(IllegalStateException("Insufficient storage space to install ${pkg.name}"))
         }
 
         val safeDirName = pkg.packageId.replace(":", "_")
-        val archiveFile = File(storage.tempCacheDir, pkg.archiveUrl.substringAfterLast('/'))
+        val archiveFile = File(storage.tempCacheDir, resolvedArchiveUrl.substringAfterLast('/'))
         val destDir = File(storage.packagesDir, safeDirName)
 
         try {
-            onProgress(0.05f, "Downloading ${pkg.name} (${WorkspaceStorageManager.formatBytes(pkg.archiveSizeBytes)})...")
-            val req = Request.Builder().url(pkg.archiveUrl).header("User-Agent", "ARDROID-IDE/1.0").build()
+            onProgress(0.05f, "Downloading ${pkg.name} v$resolvedVersion (${WorkspaceStorageManager.formatBytes(resolvedSizeBytes)})...")
+            val req = Request.Builder().url(resolvedArchiveUrl).header("User-Agent", "ARDROID-IDE/1.0").build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     return@withContext Result.failure(IllegalStateException("Download failed: HTTP ${resp.code}"))
                 }
                 val body = resp.body ?: return@withContext Result.failure(IllegalStateException("Empty HTTP body"))
-                val total = resp.body?.contentLength()?.takeIf { it > 0 } ?: pkg.archiveSizeBytes
+                val total = body.contentLength().takeIf { it > 0 } ?: resolvedSizeBytes
                 var downloaded = 0L
                 archiveFile.outputStream().use { out ->
                     body.byteStream().use { input ->
@@ -198,13 +227,13 @@ class BoardRepository(
                 }
             }
 
-            if (pkg.sha256.isNotBlank()) {
+            if (resolvedSha256.isNotBlank()) {
                 onProgress(0.70f, "Verifying SHA-256 checksum...")
                 val actualSha = storage.computeSha256(archiveFile)
-                if (!actualSha.equals(pkg.sha256, ignoreCase = true)) {
+                if (!actualSha.equals(resolvedSha256, ignoreCase = true)) {
                     archiveFile.delete()
                     return@withContext Result.failure(
-                        IllegalStateException("SHA-256 mismatch: expected ${pkg.sha256.take(12)}..., got ${actualSha.take(12)}...")
+                        IllegalStateException("SHA-256 mismatch: expected ${resolvedSha256.take(12)}..., got ${actualSha.take(12)}...")
                     )
                 }
             }
@@ -215,22 +244,28 @@ class BoardRepository(
             extractArchive(archiveFile, destDir)
             archiveFile.delete()
 
-            // For esp32:esp32, install precompiled chip SDK libs (e.g. esp32s3-libs, esp32-libs)
+            // For esp32:esp32, install precompiled chip SDK libs declared by this core version (e.g. esp32s3-libs, esp32-libs)
             if (pkg.architecture.equals("esp32", ignoreCase = true)) {
                 val defaultChipLibs = listOf("esp32s3-libs", "esp32-libs")
-                val declaredLibs = pkg.requiredTools
-                    .map { it.substringBefore('@') }
-                    .filter { it in defaultChipLibs }
-                    .ifEmpty { defaultChipLibs }
-                for ((libIdx, libName) in declaredLibs.withIndex()) {
+                val declaredToolSpecs = resolvedRequiredTools.filter { spec ->
+                    val base = spec.substringBefore('@').lowercase()
+                    base in defaultChipLibs || base.startsWith("esp32") && base.endsWith("-libs")
+                }
+                val effectiveSpecs = declaredToolSpecs.ifEmpty { defaultChipLibs }
+                for ((libIdx, spec) in effectiveSpecs.withIndex()) {
+                    val libName = spec.substringBefore('@')
                     val mcu = libName.removeSuffix("-libs").lowercase()
-                    val toolInfo = _indexToolchains.value.firstOrNull {
-                        it.name.equals(libName, ignoreCase = true) && it.downloadUrl.isNotBlank()
-                    } ?: continue
+                    if (mcu !in setOf("esp32s3", "esp32", "esp32s2", "esp32c3", "esp32c6")) continue
+                    val toolInfo = versionedIndexToolchains[spec]
+                        ?: versionedIndexToolchains["${pkg.packageId.substringBefore(':')}:$spec"]
+                        ?: _indexToolchains.value.firstOrNull {
+                            it.name.equals(libName, ignoreCase = true) && it.downloadUrl.isNotBlank()
+                        }
+                        ?: continue
                     val targetLibsRoot = File(destDir, "tools/esp32-arduino-libs")
                     val existing = findEsp32SdkDirForMcu(mcu)
                     if (existing == null || !File(existing, "flags/defines").isFile) {
-                        val basePct = 0.80f + libIdx * 0.09f
+                        val basePct = (0.78f + libIdx * 0.04f).coerceAtMost(0.95f)
                         onProgress(basePct, "Downloading ${toolInfo.name} v${toolInfo.version} (${WorkspaceStorageManager.formatBytes(toolInfo.sizeBytes)})...")
                         downloadAndExtractChipLibs(toolInfo, targetLibsRoot, mcu)
                     }
@@ -243,10 +278,10 @@ class BoardRepository(
                 maintainer = pkg.maintainer,
                 name = pkg.name,
                 architecture = pkg.architecture,
-                version = pkg.updateAvailableVersion ?: pkg.version,
+                version = resolvedVersion,
                 installPath = destDir.absolutePath,
                 sizeBytes = sizeOnDisk,
-                sha256 = pkg.sha256,
+                sha256 = resolvedSha256,
             )
             installedPackageDao.upsert(entity)
             loadCachedIndexesAndInstalledBoards()

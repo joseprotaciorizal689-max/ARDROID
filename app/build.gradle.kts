@@ -18,12 +18,12 @@ android {
 
   val resolvedVersionCode = providers.gradleProperty("ardroidVersionCode")
     .orElse(providers.environmentVariable("ARDROID_VERSION_CODE"))
-    .map { it.toIntOrNull()?.coerceAtLeast(2) ?: 2 }
-    .getOrElse(2)
+    .map { it.toIntOrNull()?.coerceAtLeast(3) ?: 3 }
+    .getOrElse(3)
   val resolvedVersionName = providers.gradleProperty("ardroidVersionName")
     .orElse(providers.environmentVariable("ARDROID_VERSION_NAME"))
-    .map { it.ifBlank { "1.0.2" } }
-    .getOrElse("1.0.2")
+    .map { it.ifBlank { "1.0.3" } }
+    .getOrElse("1.0.3")
 
   defaultConfig {
     applicationId = "com.aistudio.ardroid.izvgxd"

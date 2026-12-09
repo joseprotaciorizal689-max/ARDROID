@@ -17,6 +17,7 @@ import com.example.ardroid.storage.BuildRecordEntity
 import com.example.ardroid.storage.InstalledLibraryDao
 import com.example.ardroid.storage.ProjectEntity
 import com.example.ardroid.storage.WorkspaceStorageManager
+import com.example.ardroid.toolchain.TargetSysrootLayout
 import com.example.ardroid.toolchain.ToolchainManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -432,8 +433,11 @@ class CompilerEngine(
                 }
             } else {
                 // Arduino / C++ direct compilation via resolved GCC toolchain
-                val cCompiler = resolveSiblingOrTool(compilerExec, "g++", "gcc", customToolchainDir) ?: compilerExec
-                val objcopyExec = resolveSiblingOrTool(compilerExec, "g++", "objcopy", customToolchainDir)
+                val cCompiler = resolveCompanionTool(compilerExec, "gcc", customToolchainDir) ?: compilerExec
+                val arTool = resolveCompanionTool(compilerExec, "gcc-ar", customToolchainDir)
+                    ?: resolveCompanionTool(compilerExec, "ar", customToolchainDir)
+                val objcopyExec = resolveCompanionTool(compilerExec, "objcopy", customToolchainDir)
+                val sizeTool = resolveCompanionTool(compilerExec, "size", customToolchainDir)
 
                 val commonFlags = buildList {
                     if (board.family == PlatformFamily.ARDUINO_AVR) {
@@ -450,6 +454,8 @@ class CompilerEngine(
                         add("-DARDUINO=10819")
                         add("-DARDUINO_${board.buildBoard}")
                         add("-Os")
+                        add("-ffunction-sections")
+                        add("-fdata-sections")
                     }
                     add("-I${projectRoot.absolutePath}")
                     if (coreDir != null && coreDir.isDirectory) add("-I${coreDir.absolutePath}")
@@ -464,6 +470,43 @@ class CompilerEngine(
                     }
                 }
 
+                suspend fun compileUnit(src: File, outObj: File): Boolean {
+                    currentCoroutineContext().ensureActive()
+                    val ext = src.extension.lowercase()
+                    val isAsm = ext == "s"
+                    val isC = ext == "c"
+                    val cc = if (isC || isAsm) cCompiler else compilerExec
+                    val cmd = buildList {
+                        add(cc.absolutePath)
+                        add("-c")
+                        when {
+                            isAsm -> {
+                                add("-x")
+                                add("assembler-with-cpp")
+                            }
+                            isC -> add("-std=gnu11")
+                            else -> {
+                                add("-std=gnu++17")
+                                if (board.family == PlatformFamily.ARDUINO_AVR) {
+                                    add("-fno-exceptions")
+                                    add("-fno-threadsafe-statics")
+                                }
+                            }
+                        }
+                        addAll(commonFlags)
+                        add(src.absolutePath)
+                        add("-o")
+                        add(outObj.absolutePath)
+                    }
+                    emit("[CC] ${cc.name} ${src.name}")
+                    val rc = runProcessStreaming(cmd, projectRoot, ::emit)
+                    if (rc != 0) {
+                        parseGccDiagnostics(console.toString(), diagnostics)
+                        return false
+                    }
+                    return true
+                }
+
                 val objectFiles = mutableListOf<File>()
                 val libSources = collectLibrarySourceFiles(matchedLibRoots)
                 val sourcesToCompile = buildList {
@@ -474,29 +517,61 @@ class CompilerEngine(
                 }
 
                 for ((srcIdx, src) in sourcesToCompile.withIndex()) {
-                    currentCoroutineContext().ensureActive()
                     val objFile = File(objDir, "${srcIdx}_${src.name}.o")
-                    val isC = src.extension.equals("c", true)
-                    val cc = if (isC) cCompiler else compilerExec
-                    val cmd = buildList {
-                        add(cc.absolutePath)
-                        add("-c")
-                        add(if (isC) "-std=gnu11" else "-std=gnu++17")
-                        addAll(commonFlags)
-                        add(src.absolutePath)
-                        add("-o")
-                        add(objFile.absolutePath)
-                    }
-                    emit("[CC] ${cc.name} ${src.name}")
-                    val rc = runProcessStreaming(cmd, projectRoot, ::emit)
-                    if (rc != 0) {
-                        parseGccDiagnostics(console.toString(), diagnostics)
+                    if (!compileUnit(src, objFile)) {
                         return@withContext recordAndReturn(
-                            project, board, buildSystem, false, rc, startMs, console.toString(),
+                            project, board, buildSystem, false, 1, startMs, console.toString(),
                             diagnostics, artifacts, preprocessedPath, "COMPILE_ERROR",
                         )
                     }
                     objectFiles.add(objFile)
+                }
+
+                // Compile Arduino core + variant sources into core.a when core package is installed
+                val validUnitExts = setOf("c", "cpp", "cxx", "s")
+                val coreSources = buildList {
+                    coreDir?.takeIf { it.isDirectory }?.walkTopDown()?.filter {
+                        it.isFile && it.extension.lowercase() in validUnitExts
+                    }?.forEach { add(it) }
+                    variantDir?.takeIf { it.isDirectory }?.walkTopDown()?.filter {
+                        it.isFile && it.extension.lowercase() in validUnitExts
+                    }?.forEach { add(it) }
+                }.sortedBy { it.absolutePath }
+
+                val coreObjs = mutableListOf<File>()
+                val coreArchive = File(buildOutDir, "core.a")
+                if (coreSources.isNotEmpty()) {
+                    val coreObjDir = File(buildOutDir, "core_obj").apply { mkdirs() }
+                    emit("[CORE] Compiling ${coreSources.size} ${board.architecture} core & variant unit(s)...")
+                    for ((idx, src) in coreSources.withIndex()) {
+                        val coreObj = File(coreObjDir, "core_${idx}_${src.name}.o")
+                        if (!compileUnit(src, coreObj)) {
+                            return@withContext recordAndReturn(
+                                project, board, buildSystem, false, 1, startMs, console.toString(),
+                                diagnostics, artifacts, preprocessedPath, "COMPILE_ERROR",
+                            )
+                        }
+                        coreObjs.add(coreObj)
+                    }
+                    if (arTool != null) {
+                        emit("[AR] Archiving core.a (${coreObjs.size} objects) using ${arTool.name}...")
+                        for (batch in coreObjs.chunked(24)) {
+                            val arCmd = buildList {
+                                add(arTool.absolutePath)
+                                add("rcs")
+                                add(coreArchive.absolutePath)
+                                batch.forEach { add(it.absolutePath) }
+                            }
+                            val arRc = runProcessStreaming(arCmd, buildOutDir, ::emit)
+                            if (arRc != 0) {
+                                emit("[ERROR] Archiver failed creating core.a (exit=$arRc)")
+                                return@withContext recordAndReturn(
+                                    project, board, buildSystem, false, arRc, startMs, console.toString(),
+                                    diagnostics, artifacts, preprocessedPath, "COMPILE_ERROR",
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // Link ELF
@@ -504,10 +579,16 @@ class CompilerEngine(
                 val linkCmd = buildList {
                     add(cCompiler.absolutePath)
                     if (board.family == PlatformFamily.ARDUINO_AVR) add("-mmcu=${board.mcu}")
+                    add("-Os")
                     add("-Wl,--gc-sections")
                     add("-o")
                     add(elfFile.absolutePath)
                     objectFiles.forEach { add(it.absolutePath) }
+                    if (coreArchive.isFile) {
+                        add(coreArchive.absolutePath)
+                    } else {
+                        coreObjs.forEach { add(it.absolutePath) }
+                    }
                     add("-lm")
                 }
                 emit("[LD] Linking ${elfFile.name}")
@@ -518,6 +599,9 @@ class CompilerEngine(
                         project, board, buildSystem, false, linkRc, startMs, console.toString(),
                         diagnostics, artifacts, preprocessedPath, "LINK_ERROR",
                     )
+                }
+                if (sizeTool != null && elfFile.exists()) {
+                    runProcessStreaming(listOf(sizeTool.absolutePath, "-A", elfFile.absolutePath), buildOutDir, ::emit)
                 }
 
                 // Generate HEX / BIN / UF2 via objcopy + native C++ UF2 generator
@@ -627,6 +711,7 @@ class CompilerEngine(
         command: List<String>,
         workDir: File,
         onLine: (String) -> Unit,
+        extraEnv: Map<String, String> = emptyMap(),
     ): Int {
         val pb = ProcessBuilder(command)
             .directory(workDir)
@@ -640,7 +725,7 @@ class CompilerEngine(
                     File(rootDir, "lib").takeIf { it.isDirectory }?.let { add(it.absolutePath) }
                     pb.environment()["LD_LIBRARY_PATH"]?.takeIf { it.isNotBlank() }?.let { add(it) }
                 }
-                pb.environment()["LD_LIBRARY_PATH"] = libDirs.joinToString(":")
+                pb.environment()["LD_LIBRARY_PATH"] = libDirs.distinct().joinToString(":")
 
                 val compilerPaths = buildList {
                     add(binDir.absolutePath)
@@ -650,6 +735,9 @@ class CompilerEngine(
                 }
                 pb.environment()["COMPILER_PATH"] = compilerPaths.distinct().joinToString(":")
             }
+        }
+        extraEnv.forEach { (k, v) ->
+            if (v.isNotBlank()) pb.environment()[k] = v
         }
         val proc = pb.start()
         activeProcess.set(proc)
@@ -880,6 +968,10 @@ class CompilerEngine(
         } else {
             val bootElf = File(sdkDir, "bin/bootloader_${bootMode}_${bootFreq}.elf").takeIf { it.isFile }
                 ?: File(sdkDir, "bin/bootloader_dio_80m.elf").takeIf { it.isFile }
+                ?: File(sdkDir, "bin/bootloader_dio_40m.elf").takeIf { it.isFile }
+                ?: File(sdkDir, "bin").listFiles()?.firstOrNull {
+                    it.isFile && it.name.startsWith("bootloader_") && it.extension.equals("elf", ignoreCase = true)
+                }
             if (bootElf != null) {
                 val bootRes = NativeBridge.buildEspImageFromElf(
                     elfPath = bootElf.absolutePath,
@@ -913,17 +1005,75 @@ class CompilerEngine(
             bootApp0.copyTo(dest, overwrite = true)
         }
 
-        // Resolve sibling compiler tools
-        val cCompiler = resolveSiblingOrTool(compilerExec, "g++", "gcc", customToolchainDir) ?: compilerExec
-        val arTool = resolveSiblingOrTool(compilerExec, "g++", "gcc-ar", customToolchainDir)
-            ?: resolveSiblingOrTool(compilerExec, "g++", "ar", customToolchainDir)
-        val sizeTool = resolveSiblingOrTool(compilerExec, "g++", "size", customToolchainDir)
-        val dynConfigFile = if (compilerExec.name.contains("xtensa-esp-elf", ignoreCase = true)) {
+        // Resolve sibling compiler tools (supports both hyphenated and jniLibs lib*.so naming)
+        val cCompiler = resolveCompanionTool(compilerExec, "gcc", customToolchainDir) ?: compilerExec
+        val arTool = resolveCompanionTool(compilerExec, "gcc-ar", customToolchainDir)
+            ?: resolveCompanionTool(compilerExec, "ar", customToolchainDir)
+            ?: toolchainManager.resolveCompanionInternalTool(compilerExec, "ar", customToolchainDir)
+        val sizeTool = resolveCompanionTool(compilerExec, "size", customToolchainDir)
+        val isXtensaUnified = ToolchainManager.isXtensaUnifiedBinary(compilerExec)
+        val dynConfigFile = if (isXtensaUnified) {
             toolchainManager.resolveDynConfigPlugin(mcu, customToolchainDir, compilerExec.parentFile)
         } else null
-        val dynConfigFlag = if (compilerExec.name.contains("xtensa-esp-elf", ignoreCase = true)) {
+        val dynConfigFlag = if (isXtensaUnified) {
             "-mdynconfig=${dynConfigFile?.absolutePath ?: "xtensa_${mcu}.so"}"
         } else null
+        val espEnv = buildMap {
+            if (dynConfigFile != null) {
+                put("XTENSA_GNU_CONFIG", dynConfigFile.absolutePath)
+            }
+        }
+
+        // Detect flat Android nativeLibraryDir packaging (lib*_gpp.so + lib*_cc1plus.so + lib*_as.so + lib*_ld.so):
+        // when unprefixed libexec/cc1plus is absent, invoke compiler stages directly without relying on gcc driver PATH lookup.
+        val hasStandardDriverLayout = compilerExec.parentFile?.let { File(it, "cc1plus").isFile } == true ||
+            compilerExec.parentFile?.parentFile?.let { root ->
+                File(root, "libexec").walkTopDown().maxDepth(4).any { it.isFile && it.name == "cc1plus" }
+            } == true
+        val stageCc1Plus = toolchainManager.resolveCompanionInternalTool(compilerExec, "cc1plus", customToolchainDir)
+        val stageCc1 = toolchainManager.resolveCompanionInternalTool(compilerExec, "cc1", customToolchainDir)
+        val stageAs = toolchainManager.resolveCompanionInternalTool(compilerExec, "as", customToolchainDir)
+        val stageLd = toolchainManager.resolveCompanionInternalTool(compilerExec, "ld", customToolchainDir)
+        val useDirectStages = !hasStandardDriverLayout &&
+            ToolchainManager.isJniPackagedBinary(compilerExec) &&
+            stageCc1Plus != null && stageAs != null && stageLd != null
+
+        val isRiscV = mcu.contains("c3") || mcu.contains("c6") || mcu.contains("c2") ||
+            mcu.contains("h2") || mcu.contains("c5") || mcu.contains("p4")
+        val targetTriples = if (isRiscV) {
+            listOf("riscv32-esp-elf")
+        } else {
+            listOf("xtensa-esp-elf", "xtensa-esp32s3-elf", "xtensa-esp32-elf", "xtensa-esp32s2-elf")
+        }
+        val multilibHints = when {
+            mcu.contains("c3") -> listOf("rv32imc/ilp32", "rv32imc_zicsr_zifencei/ilp32", "esp32c3")
+            mcu.contains("c6") -> listOf("rv32imac/ilp32", "rv32imac_zicsr_zifencei/ilp32", "esp32c6")
+            mcu.contains("s3") -> listOf("esp32s3")
+            mcu.contains("s2") -> listOf("esp32s2")
+            else -> listOf("esp32")
+        }
+        val targetSysroot: TargetSysrootLayout? = if (useDirectStages) {
+            toolchainManager.discoverTargetSysroot(compilerExec, targetTriples, customToolchainDir, multilibHints)
+        } else null
+
+        if (useDirectStages && stageCc1Plus != null && stageAs != null && stageLd != null) {
+            emit("[STAGE] Direct Bionic stage pipeline active: ${stageCc1Plus.name} -> ${stageAs.name} -> ${stageLd.name}")
+            if (targetSysroot == null) {
+                emit("[ERROR] Missing target C++/Newlib sysroot headers & CRT libraries for ${targetTriples.first()}.")
+                emit("[ACTION] Download/extract '${targetTriples.first()}-sysroot' into app toolchains or set Custom Toolchain Path in Settings.")
+                diagnostics.add(
+                    DiagnosticItem(
+                        file = project.activeFileRelativePath,
+                        line = 1,
+                        column = 1,
+                        severity = DiagnosticSeverity.ERROR,
+                        message = "Missing target C++/Newlib sysroot headers & CRT for ${targetTriples.first()}",
+                    )
+                )
+                return false
+            }
+            emit("[SYSROOT] Headers=${targetSysroot.includeDirs.size}, LibDirs=${targetSysroot.libDirs.size}, CRT=${targetSysroot.crtObjects.keys.joinToString(",")}")
+        }
 
         val extraBoardDefines = buildList {
             add("-DF_CPU=${board.cpuFreqMhz}000000L")
@@ -949,7 +1099,7 @@ class CompilerEngine(
                 add("-DARDUINO_USB_CDC_ON_BOOT=$cdcOnBoot")
             }
             if (project.customBuildFlags.isNotBlank()) {
-                addAll(project.customBuildFlags.split(Regex("\\s+")).filter { it.isNotBlank() })
+                addAll(tokenizeArgString(project.customBuildFlags))
             }
         }
 
@@ -964,6 +1114,12 @@ class CompilerEngine(
             add("-I${coreDir.absolutePath}")
             if (variantDir != null && variantDir.isDirectory) add("-I${variantDir.absolutePath}")
             libIncludeDirs.forEach { add("-I${it.absolutePath}") }
+            if (targetSysroot != null) {
+                targetSysroot.includeDirs.forEach { dir ->
+                    add("-isystem")
+                    add(dir.absolutePath)
+                }
+            }
             add("@${buildOpt.absolutePath}")
             add("@${fileOpts.absolutePath}")
         }
@@ -972,7 +1128,72 @@ class CompilerEngine(
             currentCoroutineContext().ensureActive()
             val ext = src.extension.lowercase()
             val isAsm = ext == "s"
+            val isAsmPreprocessed = src.extension == "S"
             val isC = ext == "c"
+
+            if (useDirectStages && stageCc1Plus != null && stageAs != null) {
+                val rawStageFlags = buildList {
+                    if (dynConfigFlag != null) add(dynConfigFlag)
+                    when {
+                        isAsm || isAsmPreprocessed -> File(sdkDir, "flags/S_flags").takeIf { it.isFile }?.let { add("@${it.absolutePath}") }
+                        isC -> {
+                            File(sdkDir, "flags/c_flags").takeIf { it.isFile }?.let { add("@${it.absolutePath}") }
+                            add("-Werror=return-type")
+                        }
+                        else -> {
+                            File(sdkDir, "flags/cpp_flags").takeIf { it.isFile }?.let { add("@${it.absolutePath}") }
+                            add("-Werror=return-type")
+                        }
+                    }
+                    add("-w")
+                    add("-Os")
+                    addAll(extraBoardDefines)
+                    addAll(commonIncAndSdkFlags)
+                }
+                val expandedFlags = expandResponseArgs(rawStageFlags)
+                val asFlags = extractAsFlags(expandedFlags, isRiscV)
+
+                val asmFile = if (isAsm && !isAsmPreprocessed) {
+                    src
+                } else {
+                    val tempS = File(outObj.parentFile, "${outObj.nameWithoutExtension}.s")
+                    val cc1Exec = if (isC || isAsmPreprocessed) (stageCc1 ?: stageCc1Plus) else stageCc1Plus
+                    val cc1Args = buildList {
+                        add(cc1Exec.absolutePath)
+                        add("-quiet")
+                        if (isAsmPreprocessed) {
+                            add("-E")
+                            add("-lang-asm")
+                        }
+                        addAll(filterFlagsForCc1(expandedFlags))
+                        add(src.absolutePath)
+                        add("-o")
+                        add(tempS.absolutePath)
+                    }
+                    val ccRc = runProcessStreaming(cc1Args, projectRoot, emit, espEnv)
+                    if (ccRc != 0 || !tempS.isFile) {
+                        parseGccDiagnostics(console.toString(), diagnostics)
+                        return false
+                    }
+                    tempS
+                }
+
+                val asCmd = buildList {
+                    add(stageAs.absolutePath)
+                    addAll(asFlags)
+                    add(asmFile.absolutePath)
+                    add("-o")
+                    add(outObj.absolutePath)
+                }
+                val asRc = runProcessStreaming(asCmd, projectRoot, emit, espEnv)
+                if (asmFile != src) asmFile.delete()
+                if (asRc != 0 || !outObj.isFile) {
+                    parseGccDiagnostics(console.toString(), diagnostics)
+                    return false
+                }
+                return true
+            }
+
             val cc = if (isC || isAsm) cCompiler else compilerExec
             val cmd = buildList {
                 add(cc.absolutePath)
@@ -1002,7 +1223,7 @@ class CompilerEngine(
                 add("-o")
                 add(outObj.absolutePath)
             }
-            val rc = runProcessStreaming(cmd, projectRoot, emit)
+            val rc = runProcessStreaming(cmd, projectRoot, emit, espEnv)
             if (rc != 0) {
                 parseGccDiagnostics(console.toString(), diagnostics)
                 return false
@@ -1067,38 +1288,62 @@ class CompilerEngine(
         // 3. Final Link
         val elfFile = File(buildOutDir, "${project.name}.elf")
         val mapFile = File(buildOutDir, "${project.name}.map")
-        val linkCmd = buildList {
-            add(compilerExec.absolutePath)
-            if (dynConfigFlag != null) add(dynConfigFlag)
-            add("-Wl,--Map=${mapFile.absolutePath}")
-            add("-L${File(sdkDir, "lib").absolutePath}")
-            add("-L${File(sdkDir, "ld").absolutePath}")
-            add("-L${File(sdkDir, memoryType).absolutePath}")
-            add("-Wl,--wrap=esp_panic_handler")
-            add("-Wl,--wrap=esp_bt_mem_release")
-            add("-Wl,--wrap=esp_bt_controller_mem_release")
-            add("-Wl,--wrap=_Z21esp_matter_mem_callocjj")
-            add("-Wl,--wrap=_Z22esp_matter_mem_reallocPvj")
-            add("-Wl,--wrap=_Z19esp_matter_mem_freePv")
-            File(sdkDir, "flags/ld_flags").takeIf { it.isFile }?.let { add("@${it.absolutePath}") }
-            File(sdkDir, "flags/ld_scripts").takeIf { it.isFile }?.let { add("@${it.absolutePath}") }
-            add("-Wl,--start-group")
-            sketchAndLibObjs.forEach { add(it.absolutePath) }
-            if (coreArchive.isFile) {
-                add(coreArchive.absolutePath)
-            } else {
-                coreObjs.forEach { add(it.absolutePath) }
+        val linkRc = if (useDirectStages && stageLd != null && targetSysroot != null) {
+            val rawLinkFlags = buildList {
+                File(sdkDir, "flags/ld_flags").takeIf { it.isFile }?.let { add("@${it.absolutePath}") }
+                File(sdkDir, "flags/ld_scripts").takeIf { it.isFile }?.let { add("@${it.absolutePath}") }
             }
-            if (linkLibsTxt.isFile && linkLibsTxt.length() > 0) {
-                add("@${linkLibsTxt.absolutePath}")
+            val rawLinkLibs = if (linkLibsTxt.isFile && linkLibsTxt.length() > 0) {
+                expandResponseArgs(listOf("@${linkLibsTxt.absolutePath}"))
+            } else emptyList()
+            val ldArgs = buildDirectLdArgs(
+                ldExec = stageLd,
+                elfFile = elfFile,
+                mapFile = mapFile,
+                sdkDir = sdkDir,
+                memoryType = memoryType,
+                sysroot = targetSysroot,
+                expandedLdFlags = splitLinkArgsFromDriverFlags(expandResponseArgs(rawLinkFlags)),
+                expandedLdLibs = splitLinkArgsFromDriverFlags(rawLinkLibs),
+                objectFiles = sketchAndLibObjs,
+                coreArchiveOrObjects = if (coreArchive.isFile) listOf(coreArchive) else coreObjs,
+            )
+            emit("[LD] Direct linking ${elfFile.name} (${stageLd.name})...")
+            runProcessStreaming(ldArgs, buildOutDir, emit, espEnv)
+        } else {
+            val linkCmd = buildList {
+                add(compilerExec.absolutePath)
+                if (dynConfigFlag != null) add(dynConfigFlag)
+                add("-Wl,--Map=${mapFile.absolutePath}")
+                add("-L${File(sdkDir, "lib").absolutePath}")
+                add("-L${File(sdkDir, "ld").absolutePath}")
+                add("-L${File(sdkDir, memoryType).absolutePath}")
+                add("-Wl,--wrap=esp_panic_handler")
+                add("-Wl,--wrap=esp_bt_mem_release")
+                add("-Wl,--wrap=esp_bt_controller_mem_release")
+                add("-Wl,--wrap=_Z21esp_matter_mem_callocjj")
+                add("-Wl,--wrap=_Z22esp_matter_mem_reallocPvj")
+                add("-Wl,--wrap=_Z19esp_matter_mem_freePv")
+                File(sdkDir, "flags/ld_flags").takeIf { it.isFile }?.let { add("@${it.absolutePath}") }
+                File(sdkDir, "flags/ld_scripts").takeIf { it.isFile }?.let { add("@${it.absolutePath}") }
+                add("-Wl,--start-group")
+                sketchAndLibObjs.forEach { add(it.absolutePath) }
+                if (coreArchive.isFile) {
+                    add(coreArchive.absolutePath)
+                } else {
+                    coreObjs.forEach { add(it.absolutePath) }
+                }
+                if (linkLibsTxt.isFile && linkLibsTxt.length() > 0) {
+                    add("@${linkLibsTxt.absolutePath}")
+                }
+                add("-Wl,--end-group")
+                add("-Wl,-EL")
+                add("-o")
+                add(elfFile.absolutePath)
             }
-            add("-Wl,--end-group")
-            add("-Wl,-EL")
-            add("-o")
-            add(elfFile.absolutePath)
+            emit("[LD] Linking ${elfFile.name} (${compilerExec.name})...")
+            runProcessStreaming(linkCmd, buildOutDir, emit, espEnv)
         }
-        emit("[LD] Linking ${elfFile.name} (${compilerExec.name})...")
-        val linkRc = runProcessStreaming(linkCmd, buildOutDir, emit)
         if (linkRc != 0 || !elfFile.isFile) {
             parseGccDiagnostics(console.toString(), diagnostics)
             diagnostics.add(
@@ -1115,7 +1360,7 @@ class CompilerEngine(
 
         // 4. Size inspection & ELF-to-BIN native ESP image generation
         if (sizeTool != null) {
-            runProcessStreaming(listOf(sizeTool.absolutePath, "-A", elfFile.absolutePath), buildOutDir, emit)
+            runProcessStreaming(listOf(sizeTool.absolutePath, "-A", elfFile.absolutePath), buildOutDir, emit, espEnv)
         }
 
         val binFile = File(buildOutDir, "${project.name}.bin")
@@ -1161,11 +1406,13 @@ class CompilerEngine(
         return true
     }
 
-    private fun resolveSiblingOrTool(compilerExec: File, fromSuffix: String, toSuffix: String, customToolchainDir: String): File? {
-        val siblingName = compilerExec.name.replace(fromSuffix, toSuffix)
-        val sibling = File(compilerExec.parentFile, siblingName)
-        if (sibling.isFile) return sibling
-        return toolchainManager.resolveExecutable(siblingName, customToolchainDir)
+    private fun resolveCompanionTool(compilerExec: File, toSuffix: String, customToolchainDir: String): File? {
+        val candidates = ToolchainManager.companionToolCandidates(compilerExec.name, toSuffix)
+        for (name in candidates) {
+            val sibling = File(compilerExec.parentFile, name)
+            if (sibling.isFile) return sibling
+        }
+        return toolchainManager.resolveFirstExecutable(candidates, customToolchainDir)
     }
 
     private fun collectLibrarySourceFiles(libRoots: Collection<File>): List<File> {
@@ -1224,5 +1471,157 @@ class CompilerEngine(
         freqStr.contains("26", true) -> 1
         freqStr.contains("20", true) -> 2
         else -> 0xF
+    }
+
+    companion object {
+        fun tokenizeArgString(raw: String): List<String> {
+            val out = mutableListOf<String>()
+            val cur = StringBuilder()
+            var inSingle = false
+            var inDouble = false
+            var escaped = false
+            var hasToken = false
+            for (ch in raw) {
+                if (escaped) {
+                    cur.append(ch)
+                    escaped = false
+                    hasToken = true
+                    continue
+                }
+                when {
+                    ch == '\\' && !inSingle -> {
+                        escaped = true
+                    }
+                    ch == '\'' && !inDouble -> {
+                        inSingle = !inSingle
+                        hasToken = true
+                    }
+                    ch == '"' && !inSingle -> {
+                        inDouble = !inDouble
+                        hasToken = true
+                    }
+                    ch.isWhitespace() && !inSingle && !inDouble -> {
+                        if (hasToken) {
+                            out.add(cur.toString())
+                            cur.setLength(0)
+                            hasToken = false
+                        }
+                    }
+                    else -> {
+                        cur.append(ch)
+                        hasToken = true
+                    }
+                }
+            }
+            if (hasToken) out.add(cur.toString())
+            return out
+        }
+
+        fun expandResponseArgs(rawArgs: List<String>, depth: Int = 0): List<String> {
+            if (depth > 8) return rawArgs
+            val expanded = mutableListOf<String>()
+            for (arg in rawArgs) {
+                if (arg.startsWith("@") && arg.length > 1) {
+                    val f = File(arg.substring(1))
+                    if (f.isFile) {
+                        val tokens = tokenizeArgString(f.readText())
+                        expanded.addAll(expandResponseArgs(tokens, depth + 1))
+                    }
+                } else {
+                    expanded.add(arg)
+                }
+            }
+            return expanded
+        }
+
+        fun filterFlagsForCc1(expandedFlags: List<String>): List<String> {
+            val out = mutableListOf<String>()
+            var i = 0
+            while (i < expandedFlags.size) {
+                val f = expandedFlags[i]
+                when {
+                    f in setOf("-c", "-MMD", "-MD", "-MP", "-pipe", "-E", "-S", "-pthread") -> Unit
+                    f in setOf("-MF", "-MT", "-MQ", "-x") -> {
+                        i++
+                    }
+                    f.startsWith("-Wl,") || f.startsWith("-Wa,") -> Unit
+                    else -> out.add(f)
+                }
+                i++
+            }
+            return out
+        }
+
+        fun extractAsFlags(expandedFlags: List<String>, isRiscV: Boolean): List<String> {
+            val out = mutableListOf<String>()
+            for (f in expandedFlags) {
+                when {
+                    f.startsWith("-Wa,") -> {
+                        f.removePrefix("-Wa,").split(',').filter { it.isNotBlank() }.forEach { out.add(it) }
+                    }
+                    isRiscV && (f.startsWith("-march=") || f.startsWith("-mabi=")) -> out.add(f)
+                    !isRiscV && f == "-mlongcalls" -> out.add("--longcalls")
+                }
+            }
+            return out.distinct()
+        }
+
+        fun splitLinkArgsFromDriverFlags(expandedFlags: List<String>): List<String> {
+            val out = mutableListOf<String>()
+            for (f in expandedFlags) {
+                when {
+                    f.startsWith("-Wl,") -> {
+                        f.removePrefix("-Wl,").split(',').filter { it.isNotBlank() }.forEach { out.add(it) }
+                    }
+                    f in setOf("-nostdlib", "-c", "-pipe", "-pthread", "-Os", "-O2", "-O1", "-O0", "-Og", "-w") -> Unit
+                    f.startsWith("-f") || f.startsWith("-m") || f.startsWith("-W") -> Unit
+                    else -> out.add(f)
+                }
+            }
+            return out
+        }
+
+        fun buildDirectLdArgs(
+            ldExec: File,
+            elfFile: File,
+            mapFile: File,
+            sdkDir: File,
+            memoryType: String,
+            sysroot: TargetSysrootLayout,
+            expandedLdFlags: List<String>,
+            expandedLdLibs: List<String>,
+            objectFiles: List<File>,
+            coreArchiveOrObjects: List<File>,
+        ): List<String> = buildList {
+            add(ldExec.absolutePath)
+            add("-Map=${mapFile.absolutePath}")
+            add("-L${File(sdkDir, "lib").absolutePath}")
+            add("-L${File(sdkDir, "ld").absolutePath}")
+            add("-L${File(sdkDir, memoryType).absolutePath}")
+            sysroot.libDirs.forEach { add("-L${it.absolutePath}") }
+            add("--wrap=esp_panic_handler")
+            add("--wrap=esp_bt_mem_release")
+            add("--wrap=esp_bt_controller_mem_release")
+            add("--wrap=_Z21esp_matter_mem_callocjj")
+            add("--wrap=_Z22esp_matter_mem_reallocPvj")
+            add("--wrap=_Z19esp_matter_mem_freePv")
+            addAll(expandedLdFlags)
+            sysroot.crtObjects["crti.o"]?.let { add(it.absolutePath) }
+            sysroot.crtObjects["crtbegin.o"]?.let { add(it.absolutePath) }
+            add("--start-group")
+            objectFiles.forEach { add(it.absolutePath) }
+            coreArchiveOrObjects.forEach { add(it.absolutePath) }
+            addAll(expandedLdLibs)
+            add("-lstdc++")
+            add("-lm")
+            add("-lc")
+            add("-lgcc")
+            add("--end-group")
+            sysroot.crtObjects["crtend.o"]?.let { add(it.absolutePath) }
+            sysroot.crtObjects["crtn.o"]?.let { add(it.absolutePath) }
+            add("-EL")
+            add("-o")
+            add(elfFile.absolutePath)
+        }
     }
 }

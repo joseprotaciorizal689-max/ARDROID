@@ -1,6 +1,7 @@
 package com.example.ardroid.boardmanager
 
 import com.example.ardroid.core.model.BoardPackageInfo
+import com.example.ardroid.core.model.BoardPackageVersion
 import com.example.ardroid.core.model.ToolchainInfo
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -14,6 +15,7 @@ import kotlinx.serialization.json.longOrNull
 data class ParsedPackageIndex(
     val packages: List<BoardPackageInfo>,
     val tools: List<ToolchainInfo>,
+    val versionedTools: Map<String, ToolchainInfo> = emptyMap(),
 )
 
 object PackageIndexParser {
@@ -22,10 +24,13 @@ object PackageIndexParser {
 
     fun parse(jsonText: String, sourceIndexUrl: String): ParsedPackageIndex {
         val root = jsonParser.parseToJsonElement(jsonText).jsonObject
-        val packagesArray = root["packages"] as? JsonArray ?: return ParsedPackageIndex(emptyList(), emptyList())
+        val packagesArray = root["packages"] as? JsonArray
+            ?: return ParsedPackageIndex(emptyList(), emptyList(), emptyMap())
 
         val latestPlatforms = linkedMapOf<String, Pair<BoardPackageInfo, String>>()
+        val versionsByPkg = linkedMapOf<String, MutableMap<String, BoardPackageVersion>>()
         val parsedTools = linkedMapOf<String, ToolchainInfo>()
+        val versionedTools = linkedMapOf<String, ToolchainInfo>()
 
         for (pkgElem in packagesArray) {
             val pkgObj = pkgElem as? JsonObject ?: continue
@@ -74,15 +79,29 @@ object PackageIndexParser {
                         ?: plat["size"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
                         ?: 0L
 
+                    val archiveUrl = plat.str("url", "")
+                    val desc = "${plat.str("category", "Embedded")} core for $arch (${boardNames.size} boards declared in index)"
+
+                    val verEntry = BoardPackageVersion(
+                        version = version,
+                        archiveUrl = archiveUrl,
+                        archiveSizeBytes = sizeVal,
+                        sha256 = checksum,
+                        requiredTools = reqTools,
+                        supportedBoardNames = boardNames,
+                        description = desc,
+                    )
+                    versionsByPkg.getOrPut(pkgId) { linkedMapOf() }[version] = verEntry
+
                     val info = BoardPackageInfo(
                         packageId = pkgId,
                         maintainer = maintainer,
                         name = plat.str("name", "$pkgName $arch"),
                         architecture = arch,
                         version = version,
-                        description = "${plat.str("category", "Embedded")} core for $arch (${boardNames.size} boards declared in index)",
+                        description = desc,
                         indexUrl = sourceIndexUrl,
-                        archiveUrl = plat.str("url", ""),
+                        archiveUrl = archiveUrl,
                         archiveSizeBytes = sizeVal,
                         sha256 = checksum,
                         requiredTools = reqTools,
@@ -129,28 +148,39 @@ object PackageIndexParser {
 
                     if (arm64HostUrl.isNotBlank()) {
                         val id = "$pkgName:$toolName"
+                        val toolInfo = ToolchainInfo(
+                            id = id,
+                            name = toolName,
+                            targetArch = hostLabel.ifEmpty { "aarch64-linux-gnu" },
+                            version = toolVersion,
+                            description = "Upstream tool from $pkgName index ($hostLabel)",
+                            binaries = inferBinariesForTool(toolName),
+                            downloadUrl = arm64HostUrl,
+                            sha256 = arm64Sha,
+                            sizeBytes = arm64Size,
+                        )
+                        versionedTools["$id@$toolVersion"] = toolInfo
+                        versionedTools["$toolName@$toolVersion"] = toolInfo
                         val existing = parsedTools[id]
                         if (existing == null || compareVersions(toolVersion, existing.version) > 0) {
-                            parsedTools[id] = ToolchainInfo(
-                                id = id,
-                                name = toolName,
-                                targetArch = hostLabel.ifEmpty { "aarch64-linux-gnu" },
-                                version = toolVersion,
-                                description = "Upstream tool from $pkgName index ($hostLabel)",
-                                binaries = inferBinariesForTool(toolName),
-                                downloadUrl = arm64HostUrl,
-                                sha256 = arm64Sha,
-                                sizeBytes = arm64Size,
-                            )
+                            parsedTools[id] = toolInfo
                         }
                     }
                 }
             }
         }
 
+        val finalPackages = latestPlatforms.entries.map { (pkgId, pair) ->
+            val sortedVersions = versionsByPkg[pkgId]?.values
+                ?.sortedWith { a, b -> compareVersions(b.version, a.version) }
+                .orEmpty()
+            pair.first.copy(availableVersions = sortedVersions)
+        }
+
         return ParsedPackageIndex(
-            packages = latestPlatforms.values.map { it.first },
+            packages = finalPackages,
             tools = parsedTools.values.toList(),
+            versionedTools = versionedTools,
         )
     }
 

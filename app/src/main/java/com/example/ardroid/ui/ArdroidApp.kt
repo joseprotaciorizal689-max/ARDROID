@@ -353,7 +353,7 @@ fun ArdroidApp(
                                         taskProgress = packageTaskProgress,
                                         taskStatus = packageTaskStatus,
                                         onRefreshIndexes = viewModel::syncBoardIndexes,
-                                        onInstallPackage = viewModel::installBoardPackage,
+                                        onInstallPackage = { pkg, ver -> viewModel.installBoardPackage(pkg, ver) },
                                         onInstallMissingEsp32Libs = viewModel::installMissingEsp32SdkLibs,
                                         onRemovePackage = viewModel::removeBoardPackage,
                                         onSelectBoard = { board ->
@@ -412,7 +412,7 @@ fun ArdroidApp(
                                         onSendText = viewModel::sendSerialText,
                                         onSetBaudRate = { baud ->
                                             scope.launch { viewModel.settingsRepo.setSerialBaudRate(baud) }
-                                            viewModel.serialMonitor.setBaudRate(baud)
+                                            viewModel.serialMonitor.setBaudRate(baud, scope)
                                         },
                                         onToggleTimestamps = { v -> scope.launch { viewModel.settingsRepo.setSerialShowTimestamps(v) } },
                                         onToggleAutoScroll = { v -> scope.launch { viewModel.settingsRepo.setSerialAutoScroll(v) } },

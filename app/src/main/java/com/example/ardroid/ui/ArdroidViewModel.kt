@@ -143,6 +143,7 @@ class ArdroidViewModel(application: Application) : AndroidViewModel(application)
 
     init {
         usbManager.register()
+        serialMonitor.attachLifecycleScope(viewModelScope)
         viewModelScope.launch {
             projectManager.ensureStarterProjectsIfEmpty()
             boardRepo.loadCachedIndexesAndInstalledBoards()
@@ -504,7 +505,9 @@ class ArdroidViewModel(application: Application) : AndroidViewModel(application)
     fun uploadLastBuild(picoMountTreeUri: Uri? = null) {
         val proj = _activeProject.value ?: return
         val board = boardRepo.getBoardById(proj.targetBoardId) ?: return
-        val artifact = _lastBuildResult.value?.artifacts?.firstOrNull { it.isValid }
+        val validArtifacts = _lastBuildResult.value?.artifacts?.filter { it.isValid }.orEmpty()
+        val artifact = validArtifacts.firstOrNull { it.format in setOf("IHEX", "BIN", "UF2") }
+            ?: validArtifacts.firstOrNull()
         if (artifact == null) {
             _snackbarMessage.value = "No valid compiled firmware artifact (.hex/.bin/.uf2) ready to upload."
             return
@@ -554,10 +557,13 @@ class ArdroidViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun installBoardPackage(pkg: BoardPackageInfo) {
+    fun installBoardPackage(
+        pkg: BoardPackageInfo,
+        selectedVersion: com.example.ardroid.core.model.BoardPackageVersion? = null,
+    ) {
         refreshConnectivity()
         viewModelScope.launch {
-            val res = boardRepo.installOrUpdatePackage(pkg) { pct, msg ->
+            val res = boardRepo.installOrUpdatePackage(pkg, selectedVersion) { pct, msg ->
                 _packageTaskProgress.value = pct
                 _packageTaskStatus.value = msg
             }
@@ -792,7 +798,7 @@ class ArdroidViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun disconnectSerial() = serialMonitor.disconnect()
-    fun sendSerialText(text: String) = serialMonitor.sendText(text, settings.value.serialSendNewline)
+    fun sendSerialText(text: String) = serialMonitor.sendText(text, settings.value.serialSendNewline, viewModelScope)
 
     // --- Storage Cleanup ---
 

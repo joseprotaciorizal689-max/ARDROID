@@ -7,7 +7,7 @@ import com.example.ardroid.core.model.BoardSpec
 import com.example.ardroid.core.model.BuildArtifact
 import com.example.ardroid.core.model.PlatformFamily
 import com.example.ardroid.core.nativebridge.NativeBridge
-import com.example.ardroid.usb.UsbSerialConnection
+import com.example.ardroid.usb.SerialTransport
 import com.example.ardroid.usb.UsbSerialManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -163,7 +163,7 @@ class FirmwareUploader(
     }
 
     private suspend fun runStk500v1(
-        conn: UsbSerialConnection,
+        conn: SerialTransport,
         flashBytes: ByteArray,
         log: StringBuilder,
         emit: (String, Float?) -> Unit,
@@ -240,7 +240,7 @@ class FirmwareUploader(
     }
 
     private suspend fun runStk500v2(
-        conn: UsbSerialConnection,
+        conn: SerialTransport,
         flashBytes: ByteArray,
         log: StringBuilder,
         emit: (String, Float?) -> Unit,
@@ -307,7 +307,7 @@ class FirmwareUploader(
     }
 
     private suspend fun runAvr109(
-        conn: UsbSerialConnection,
+        conn: SerialTransport,
         flashBytes: ByteArray,
         log: StringBuilder,
         emit: (String, Float?) -> Unit,
@@ -359,50 +359,44 @@ class FirmwareUploader(
         deviceId: Int,
         emit: (String, Float?) -> Unit,
     ): UploadResult {
-        val fwBytes = binFile.readBytes()
+        val regions = buildEsp32FlashRegions(board, binFile)
+        val totalBytes = regions.sumOf { it.data.size }
         val log = StringBuilder()
         val conn = usbManager.openConnection(deviceId, 115200).getOrElse {
             return UploadResult(false, it.message ?: "Cannot open ESP32 serial port", "")
         }
 
-        fun slipEncode(payload: ByteArray): ByteArray {
-            val out = ByteArrayOutputStream(payload.size + 8)
-            out.write(0xC0)
-            for (b in payload) {
-                when (b.toInt() and 0xFF) {
-                    0xC0 -> { out.write(0xDB); out.write(0xDC) }
-                    0xDB -> { out.write(0xDB); out.write(0xDD) }
-                    else -> out.write(b.toInt() and 0xFF)
+        fun readSlipResponse(expectedCmd: Int, timeoutMs: Int): SlipResponse? {
+            val frame = ByteArrayOutputStream()
+            val buf = ByteArray(256)
+            val deadline = System.currentTimeMillis() + timeoutMs
+            var started = false
+            while (System.currentTimeMillis() < deadline) {
+                val n = conn.read(buf, 80)
+                for (i in 0 until n) {
+                    val b = buf[i].toInt() and 0xFF
+                    if (b == 0xC0) {
+                        if (!started) {
+                            started = true
+                            frame.reset()
+                        } else if (frame.size() > 0) {
+                            val parsed = parseSlipResponse(frame.toByteArray())
+                            if (parsed != null && (expectedCmd < 0 || parsed.command == expectedCmd)) {
+                                return parsed
+                            }
+                            frame.reset()
+                        }
+                    } else if (started) {
+                        frame.write(b)
+                    }
                 }
             }
-            out.write(0xC0)
-            return out.toByteArray()
-        }
-
-        fun slipCommand(op: Int, data: ByteArray, checksum: Int = 0): ByteArray {
-            val pkt = ByteArray(8 + data.size)
-            pkt[0] = 0x00
-            pkt[1] = op.toByte()
-            pkt[2] = (data.size and 0xFF).toByte()
-            pkt[3] = ((data.size shr 8) and 0xFF).toByte()
-            pkt[4] = (checksum and 0xFF).toByte()
-            pkt[5] = ((checksum shr 8) and 0xFF).toByte()
-            pkt[6] = ((checksum shr 16) and 0xFF).toByte()
-            pkt[7] = ((checksum shr 24) and 0xFF).toByte()
-            System.arraycopy(data, 0, pkt, 8, data.size)
-            return slipEncode(pkt)
-        }
-
-        fun putU32LE(arr: ByteArray, off: Int, v: Int) {
-            arr[off] = (v and 0xFF).toByte()
-            arr[off + 1] = ((v shr 8) and 0xFF).toByte()
-            arr[off + 2] = ((v shr 16) and 0xFF).toByte()
-            arr[off + 3] = ((v shr 24) and 0xFF).toByte()
+            return null
         }
 
         try {
-            // Classic esptool DTR/RTS ROM download sequence
-            emit("Triggering ESP32 ROM Download Mode (EN/IO0)...", 0.08f)
+            // DTR/RTS ROM download reset sequence (classic UART bridge or USB-Serial/JTAG)
+            emit("Triggering ${board.mcu.uppercase()} ROM Download Mode (EN/IO0)...", 0.08f)
             conn.setDtrRts(dtr = false, rts = true)
             delay(100)
             conn.setDtrRts(dtr = true, rts = false)
@@ -420,10 +414,10 @@ class FirmwareUploader(
                 }
             }
             var synced = false
-            repeat(6) {
-                conn.write(slipCommand(0x08, syncData))
-                val rx = readExact(conn, 12, 250)
-                if (rx.isNotEmpty() && rx.any { it == 0xC0.toByte() }) {
+            repeat(8) {
+                conn.write(buildSlipCommand(0x08, syncData))
+                val resp = readSlipResponse(0x08, 250)
+                if (resp != null && resp.status == 0) {
                     synced = true
                     return@repeat
                 }
@@ -432,51 +426,73 @@ class FirmwareUploader(
             if (!synced) {
                 return UploadResult(false, "ESP32 ROM bootloader SYNC failed. Hold BOOT button if auto-reset is unavailable.", log.toString())
             }
-            emit("ESP32 ROM bootloader synchronized", 0.2f)
+            log.appendLine("Synced with ${board.mcu.uppercase()} ROM bootloader (${regions.size} flash region(s), $totalBytes bytes total)")
+            emit("ESP32 ROM bootloader synchronized", 0.18f)
 
             // SPI_ATTACH (0x0D)
-            conn.write(slipCommand(0x0D, ByteArray(8)))
-            readExact(conn, 16, 300)
-
-            val blockSize = 1024
-            val numBlocks = (fwBytes.size + blockSize - 1) / blockSize
-            val beginData = ByteArray(16)
-            putU32LE(beginData, 0, fwBytes.size)
-            putU32LE(beginData, 4, numBlocks)
-            putU32LE(beginData, 8, blockSize)
-            putU32LE(beginData, 12, 0x10000) // Application offset
-            conn.write(slipCommand(0x02, beginData))
-            readExact(conn, 16, 1500)
-
-            for (seq in 0 until numBlocks) {
-                val off = seq * blockSize
-                val chunk = ByteArray(blockSize) { idx ->
-                    if (off + idx < fwBytes.size) fwBytes[off + idx] else 0xFF.toByte()
-                }
-                var cksum = 0xEF
-                for (b in chunk) cksum = cksum xor (b.toInt() and 0xFF)
-                val dataHdr = ByteArray(16 + blockSize)
-                putU32LE(dataHdr, 0, blockSize)
-                putU32LE(dataHdr, 4, seq)
-                putU32LE(dataHdr, 8, 0)
-                putU32LE(dataHdr, 12, 0)
-                System.arraycopy(chunk, 0, dataHdr, 16, blockSize)
-                conn.write(slipCommand(0x03, dataHdr, cksum))
-                val ack = readExact(conn, 16, 800)
-                if (ack.isEmpty()) {
-                    return UploadResult(false, "ESP32 FLASH_DATA timeout at block $seq/$numBlocks", log.toString())
-                }
-                val pct = 0.2f + ((seq + 1).toFloat() / numBlocks.toFloat()) * 0.75f
-                emit("Flashing ${board.mcu}: block ${seq + 1}/$numBlocks", pct)
+            conn.write(buildSlipCommand(0x0D, ByteArray(8)))
+            val attachResp = readSlipResponse(0x0D, 400)
+            if (attachResp == null || attachResp.status != 0) {
+                return UploadResult(false, "ESP32 SPI_ATTACH failed (status=${attachResp?.status ?: "timeout"}).", log.toString())
             }
 
-            // FLASH_END (0x04) reboot=1
+            val blockSize = 1024
+            var bytesSent = 0
+            for (region in regions) {
+                val fwBytes = region.data
+                val numBlocks = (fwBytes.size + blockSize - 1) / blockSize
+                val beginData = ByteArray(16)
+                putU32LE(beginData, 0, fwBytes.size)
+                putU32LE(beginData, 4, numBlocks)
+                putU32LE(beginData, 8, blockSize)
+                putU32LE(beginData, 12, region.offset)
+                val eraseTimeoutMs = (1500 + (fwBytes.size / 65536) * 1500).coerceAtLeast(2000)
+                conn.write(buildSlipCommand(0x02, beginData))
+                val beginResp = readSlipResponse(0x02, eraseTimeoutMs)
+                if (beginResp == null || beginResp.status != 0) {
+                    return UploadResult(
+                        false,
+                        "ESP32 FLASH_BEGIN failed for ${region.label} @ 0x${region.offset.toString(16)} (status=${beginResp?.status ?: "timeout"}).",
+                        log.toString(),
+                    )
+                }
+
+                for (seq in 0 until numBlocks) {
+                    val off = seq * blockSize
+                    val chunk = ByteArray(blockSize) { idx ->
+                        if (off + idx < fwBytes.size) fwBytes[off + idx] else 0xFF.toByte()
+                    }
+                    var cksum = 0xEF
+                    for (b in chunk) cksum = cksum xor (b.toInt() and 0xFF)
+                    val dataHdr = ByteArray(16 + blockSize)
+                    putU32LE(dataHdr, 0, blockSize)
+                    putU32LE(dataHdr, 4, seq)
+                    putU32LE(dataHdr, 8, 0)
+                    putU32LE(dataHdr, 12, 0)
+                    System.arraycopy(chunk, 0, dataHdr, 16, blockSize)
+                    conn.write(buildSlipCommand(0x03, dataHdr, cksum))
+                    val ack = readSlipResponse(0x03, 1000)
+                    if (ack == null || ack.status != 0) {
+                        return UploadResult(
+                            false,
+                            "ESP32 FLASH_DATA failed for ${region.label} block $seq/$numBlocks (status=${ack?.status ?: "timeout"})",
+                            log.toString(),
+                        )
+                    }
+                    bytesSent += minOf(blockSize, fwBytes.size - off)
+                    val pct = 0.2f + (bytesSent.toFloat() / totalBytes.coerceAtLeast(1).toFloat()) * 0.75f
+                    emit("Flashing ${region.label} @ 0x${region.offset.toString(16)}: ${seq + 1}/$numBlocks", pct)
+                }
+                log.appendLine("Flashed ${region.label} (${fwBytes.size} bytes) @ 0x${region.offset.toString(16)}")
+            }
+
+            // FLASH_END (0x04): 0 = reboot into flashed application
             val endData = ByteArray(4)
             putU32LE(endData, 0, 0)
-            conn.write(slipCommand(0x04, endData))
-            readExact(conn, 16, 400)
-            emit("ESP32 flash complete (${fwBytes.size} bytes)", 1.0f)
-            return UploadResult(true, "Uploaded ${fwBytes.size} bytes via ESP32 SLIP ROM bootloader", log.toString(), fwBytes.size)
+            conn.write(buildSlipCommand(0x04, endData))
+            readSlipResponse(0x04, 400)
+            emit("ESP32 flash complete ($totalBytes bytes across ${regions.size} region(s))", 1.0f)
+            return UploadResult(true, "Uploaded $totalBytes bytes via ESP32 SLIP ROM bootloader", log.toString(), totalBytes)
         } catch (t: Throwable) {
             return UploadResult(false, "ESP32 upload failed: ${t.message}", log.toString())
         } finally {
@@ -484,7 +500,7 @@ class FirmwareUploader(
         }
     }
 
-    private fun readExact(conn: UsbSerialConnection, targetBytes: Int, timeoutMs: Int): ByteArray {
+    private fun readExact(conn: SerialTransport, targetBytes: Int, timeoutMs: Int): ByteArray {
         val out = ByteArrayOutputStream()
         val buf = ByteArray(256)
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -493,5 +509,127 @@ class FirmwareUploader(
             if (n > 0) out.write(buf, 0, n)
         }
         return out.toByteArray()
+    }
+
+    data class EspFlashRegion(
+        val label: String,
+        val offset: Int,
+        val data: ByteArray,
+    )
+
+    data class SlipResponse(
+        val direction: Int,
+        val command: Int,
+        val value: Int,
+        val status: Int,
+        val errorCode: Int,
+    )
+
+    companion object {
+        fun esp32BootloaderOffsetForMcu(mcu: String): Int {
+            val m = mcu.lowercase()
+            return if (m == "esp32" || m == "esp32s2") 0x1000 else 0x0
+        }
+
+        fun buildEsp32FlashRegions(board: BoardSpec, appBinFile: File): List<EspFlashRegion> {
+            val regions = mutableListOf<EspFlashRegion>()
+            val outDir = appBinFile.parentFile
+            val prefix = appBinFile.nameWithoutExtension
+            if (outDir != null && outDir.isDirectory) {
+                val bootBin = File(outDir, "$prefix.bootloader.bin")
+                if (bootBin.isFile && bootBin.length() > 0) {
+                    regions.add(EspFlashRegion(bootBin.name, esp32BootloaderOffsetForMcu(board.mcu), bootBin.readBytes()))
+                }
+                val partBin = File(outDir, "$prefix.partitions.bin")
+                if (partBin.isFile && partBin.length() > 0) {
+                    regions.add(EspFlashRegion(partBin.name, 0x8000, partBin.readBytes()))
+                }
+                val bootApp0 = File(outDir, "boot_app0.bin")
+                if (bootApp0.isFile && bootApp0.length() > 0) {
+                    regions.add(EspFlashRegion(bootApp0.name, 0xE000, bootApp0.readBytes()))
+                }
+            }
+            regions.add(EspFlashRegion(appBinFile.name, 0x10000, appBinFile.readBytes()))
+            return regions
+        }
+
+        fun slipEncode(payload: ByteArray): ByteArray {
+            val out = ByteArrayOutputStream(payload.size + 8)
+            out.write(0xC0)
+            for (b in payload) {
+                when (b.toInt() and 0xFF) {
+                    0xC0 -> { out.write(0xDB); out.write(0xDC) }
+                    0xDB -> { out.write(0xDB); out.write(0xDD) }
+                    else -> out.write(b.toInt() and 0xFF)
+                }
+            }
+            out.write(0xC0)
+            return out.toByteArray()
+        }
+
+        fun slipUnescape(rawInnerFrame: ByteArray): ByteArray {
+            val out = ByteArrayOutputStream(rawInnerFrame.size)
+            var i = 0
+            while (i < rawInnerFrame.size) {
+                val b = rawInnerFrame[i].toInt() and 0xFF
+                if (b == 0xDB && i + 1 < rawInnerFrame.size) {
+                    when (rawInnerFrame[i + 1].toInt() and 0xFF) {
+                        0xDC -> { out.write(0xC0); i += 2 }
+                        0xDD -> { out.write(0xDB); i += 2 }
+                        else -> { out.write(b); i++ }
+                    }
+                } else {
+                    out.write(b)
+                    i++
+                }
+            }
+            return out.toByteArray()
+        }
+
+        fun buildSlipCommand(op: Int, data: ByteArray, checksum: Int = 0): ByteArray {
+            val pkt = ByteArray(8 + data.size)
+            pkt[0] = 0x00
+            pkt[1] = op.toByte()
+            pkt[2] = (data.size and 0xFF).toByte()
+            pkt[3] = ((data.size shr 8) and 0xFF).toByte()
+            pkt[4] = (checksum and 0xFF).toByte()
+            pkt[5] = ((checksum shr 8) and 0xFF).toByte()
+            pkt[6] = ((checksum shr 16) and 0xFF).toByte()
+            pkt[7] = ((checksum shr 24) and 0xFF).toByte()
+            System.arraycopy(data, 0, pkt, 8, data.size)
+            return slipEncode(pkt)
+        }
+
+        fun parseSlipResponse(rawInnerFrame: ByteArray): SlipResponse? {
+            val unescaped = slipUnescape(rawInnerFrame)
+            if (unescaped.size < 10) return null
+            val dir = unescaped[0].toInt() and 0xFF
+            if (dir != 0x01) return null
+            val cmd = unescaped[1].toInt() and 0xFF
+            val size = (unescaped[2].toInt() and 0xFF) or ((unescaped[3].toInt() and 0xFF) shl 8)
+            val value = (unescaped[4].toInt() and 0xFF) or
+                ((unescaped[5].toInt() and 0xFF) shl 8) or
+                ((unescaped[6].toInt() and 0xFF) shl 16) or
+                ((unescaped[7].toInt() and 0xFF) shl 24)
+            val statusOffset = 8 + size - 2
+            val status = if (statusOffset >= 8 && statusOffset + 1 < unescaped.size) {
+                unescaped[statusOffset].toInt() and 0xFF
+            } else {
+                unescaped[unescaped.size - 2].toInt() and 0xFF
+            }
+            val errCode = if (statusOffset >= 8 && statusOffset + 1 < unescaped.size) {
+                unescaped[statusOffset + 1].toInt() and 0xFF
+            } else {
+                unescaped[unescaped.size - 1].toInt() and 0xFF
+            }
+            return SlipResponse(dir, cmd, value, status, errCode)
+        }
+
+        private fun putU32LE(arr: ByteArray, off: Int, v: Int) {
+            arr[off] = (v and 0xFF).toByte()
+            arr[off + 1] = ((v shr 8) and 0xFF).toByte()
+            arr[off + 2] = ((v shr 16) and 0xFF).toByte()
+            arr[off + 3] = ((v shr 24) and 0xFF).toByte()
+        }
     }
 }

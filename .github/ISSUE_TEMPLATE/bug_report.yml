@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a crash, compilation issue, USB OTG failure, or UI bug in ARDROID
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thank you for helping improve ARDROID! Please share reproducible device and board details below.
+  - type: input
+    id: device
+    attributes:
+      label: Android Device & OS Version
+      placeholder: e.g., Pixel 8 (Android 15 / API 35)
+    validations:
+      required: true
+  - type: input
+    id: board
+    attributes:
+      label: Target Board & Core Version
+      placeholder: e.g., ESP32-S3 Dev Module (esp32:esp32 v3.0.7), Arduino Uno (arduino:avr v1.8.6)
+    validations:
+      required: true
+  - type: input
+    id: usb_chip
+    attributes:
+      label: USB-UART Bridge / VID:PID (if USB OTG issue)
+      placeholder: e.g., CH9102 / USB Single Serial (1A86:55D4) at 115200 baud
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open project ...
+        2. Select board ...
+        3. Tap Compile / Connect ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs / Console / ELF Diagnostics
+      render: text

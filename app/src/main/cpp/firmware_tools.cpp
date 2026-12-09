@@ -520,16 +520,23 @@ EspImageBuildResult buildEspImageFromElf(
         merged.push_back(std::move(sec));
     }
 
-    // Pad each merged segment to 4-byte multiple and optionally patch esp_app_desc.app_elf_sha256
+    // Pad each merged segment to 4-byte multiple and optionally patch esp_app_desc.app_elf_sha256.
+    // Note: esptool's --elf-sha256-offset (typically 0xB0) is measured from byte 0 of the output .bin
+    // file (24B esp_image_header_t + 8B segment header = 0x20 bytes before DROM payload start).
     uint8_t elfSha[32]{};
     sha256Compute(elfBytes.data(), elfBytes.size(), elfSha);
     for (auto& seg : merged) {
         while ((seg.data.size() % 4) != 0) {
             seg.data.push_back(0);
         }
-        if (elfSha256Offset >= 0 && seg.isDrom && seg.data.size() >= static_cast<size_t>(elfSha256Offset) + 32) {
-            if (readU32LE(seg.data.data()) == 0xABCD5432u) {
-                std::memcpy(seg.data.data() + elfSha256Offset, elfSha, 32);
+        if (elfSha256Offset >= 0 && seg.isDrom && seg.data.size() >= 176 &&
+            readU32LE(seg.data.data()) == 0xABCD5432u) {
+            constexpr int32_t kImageAndSegHeaderBytes = 0x20;
+            const size_t structOff = (elfSha256Offset >= kImageAndSegHeaderBytes)
+                ? static_cast<size_t>(elfSha256Offset - kImageAndSegHeaderBytes)
+                : static_cast<size_t>(elfSha256Offset);
+            if (structOff + 32 <= seg.data.size()) {
+                std::memcpy(seg.data.data() + structOff, elfSha, 32);
             }
         }
     }

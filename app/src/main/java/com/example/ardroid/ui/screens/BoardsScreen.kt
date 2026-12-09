@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Delete
@@ -25,6 +26,8 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -45,7 +48,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.ardroid.boardmanager.PackageIndexParser
 import com.example.ardroid.core.model.BoardPackageInfo
+import com.example.ardroid.core.model.BoardPackageVersion
 import com.example.ardroid.core.model.BoardSpec
 import com.example.ardroid.core.model.PlatformFamily
 import com.example.ardroid.storage.WorkspaceStorageManager
@@ -60,7 +65,7 @@ fun BoardsScreen(
     taskProgress: Float?,
     taskStatus: String?,
     onRefreshIndexes: () -> Unit,
-    onInstallPackage: (BoardPackageInfo) -> Unit,
+    onInstallPackage: (BoardPackageInfo, BoardPackageVersion?) -> Unit,
     onInstallMissingEsp32Libs: () -> Unit,
     onRemovePackage: (String) -> Unit,
     onSelectBoard: (BoardSpec) -> Unit,
@@ -68,6 +73,8 @@ fun BoardsScreen(
     var selectedTab by remember { mutableIntStateOf(0) }
     var searchQuery by remember { mutableStateOf("") }
     var familyFilter by remember { mutableStateOf<PlatformFamily?>(null) }
+    var selectedVersionByPkg by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var openVersionMenuPkgId by remember { mutableStateOf<String?>(null) }
 
     Column(
         modifier = Modifier
@@ -140,6 +147,17 @@ fun BoardsScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 items(filteredPkgs, key = { it.packageId }) { pkg ->
+                    val defaultVer = pkg.updateAvailableVersion
+                        ?: pkg.availableVersions.firstOrNull()?.version
+                        ?: pkg.version
+                    val activeVerStr = selectedVersionByPkg[pkg.packageId] ?: defaultVer
+                    val chosenVerObj = pkg.availableVersions.firstOrNull { it.version == activeVerStr }
+                        ?: pkg.availableVersions.firstOrNull()
+                    val displaySize = chosenVerObj?.archiveSizeBytes?.takeIf { it > 0L } ?: pkg.archiveSizeBytes
+                    val displayTools = chosenVerObj?.requiredTools?.ifEmpty { pkg.requiredTools } ?: pkg.requiredTools
+                    val needsActionForSelection = !pkg.isInstalled ||
+                        (chosenVerObj != null && chosenVerObj.version != pkg.version)
+
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)),
                         modifier = Modifier.fillMaxWidth(),
@@ -153,7 +171,8 @@ fun BoardsScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(pkg.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                                     Text(
-                                        "${pkg.maintainer} • ${pkg.architecture} • v${pkg.version}",
+                                        "${pkg.maintainer} • ${pkg.architecture} • " +
+                                            if (pkg.isInstalled) "Installed v${pkg.version}" else "Latest v${pkg.version}",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.primary,
                                     )
@@ -167,18 +186,18 @@ fun BoardsScreen(
                                 }
                             }
                             Spacer(Modifier.height(6.dp))
-                            Text(pkg.description, style = MaterialTheme.typography.bodySmall)
-                            if (pkg.requiredTools.isNotEmpty()) {
+                            Text(chosenVerObj?.description?.ifBlank { pkg.description } ?: pkg.description, style = MaterialTheme.typography.bodySmall)
+                            if (displayTools.isNotEmpty()) {
                                 Spacer(Modifier.height(4.dp))
                                 Text(
-                                    "Required tools: ${pkg.requiredTools.joinToString(", ")}",
+                                    "Required tools: ${displayTools.joinToString(", ")}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            if (pkg.archiveSizeBytes > 0) {
+                            if (displaySize > 0) {
                                 Text(
-                                    "Archive size: ${WorkspaceStorageManager.formatBytes(pkg.archiveSizeBytes)}",
+                                    "Archive size: ${WorkspaceStorageManager.formatBytes(displaySize)}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -209,17 +228,55 @@ fun BoardsScreen(
                                 }
                             }
                             Spacer(Modifier.height(10.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (!pkg.isInstalled || pkg.updateAvailableVersion != null) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (pkg.availableVersions.size > 1) {
+                                    androidx.compose.foundation.layout.Box {
+                                        OutlinedButton(
+                                            onClick = { openVersionMenuPkgId = pkg.packageId },
+                                            modifier = Modifier.testTag("version_picker_${pkg.packageId}"),
+                                        ) {
+                                            Text("v${chosenVerObj?.version ?: activeVerStr}")
+                                            Icon(Icons.Default.ArrowDropDown, contentDescription = "Select core version", modifier = Modifier.size(18.dp))
+                                        }
+                                        DropdownMenu(
+                                            expanded = openVersionMenuPkgId == pkg.packageId,
+                                            onDismissRequest = { openVersionMenuPkgId = null },
+                                        ) {
+                                            pkg.availableVersions.forEachIndexed { idx, verOpt ->
+                                                val isCurrInstalled = pkg.isInstalled && verOpt.version == pkg.version
+                                                val suffix = buildString {
+                                                    if (idx == 0) append(" (Latest)")
+                                                    if (isCurrInstalled) append(" [Installed]")
+                                                }
+                                                DropdownMenuItem(
+                                                    text = { Text("v${verOpt.version}$suffix") },
+                                                    onClick = {
+                                                        selectedVersionByPkg = selectedVersionByPkg + (pkg.packageId to verOpt.version)
+                                                        openVersionMenuPkgId = null
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                if (needsActionForSelection) {
+                                    val targetVerLabel = chosenVerObj?.version ?: activeVerStr
+                                    val buttonText = when {
+                                        !pkg.isInstalled -> "Install v$targetVerLabel"
+                                        PackageIndexParser.compareVersions(targetVerLabel, pkg.version) > 0 -> "Update to v$targetVerLabel"
+                                        else -> "Switch to v$targetVerLabel"
+                                    }
                                     Button(
-                                        onClick = { onInstallPackage(pkg) },
+                                        onClick = { onInstallPackage(pkg, chosenVerObj) },
                                         enabled = isOnline && taskProgress == null,
+                                        modifier = Modifier.testTag("install_pkg_${pkg.packageId}"),
                                     ) {
                                         Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            if (pkg.updateAvailableVersion != null) "Update to ${pkg.updateAvailableVersion}" else "Install",
-                                        )
+                                        Text(buttonText)
                                     }
                                 }
                                 if (pkg.packageId == "esp32:esp32" && pkg.isInstalled && esp32MissingChipLibs.isNotEmpty()) {

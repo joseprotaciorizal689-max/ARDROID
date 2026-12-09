@@ -43,6 +43,17 @@ data class BoardSpec(
 )
 
 @Serializable
+data class BoardPackageVersion(
+    val version: String,
+    val archiveUrl: String,
+    val archiveSizeBytes: Long,
+    val sha256: String,
+    val requiredTools: List<String>,
+    val supportedBoardNames: List<String>,
+    val description: String = "",
+)
+
+@Serializable
 data class BoardPackageInfo(
     val packageId: String,
     val maintainer: String,
@@ -59,6 +70,7 @@ data class BoardPackageInfo(
     val isInstalled: Boolean = false,
     val installedPath: String? = null,
     val updateAvailableVersion: String? = null,
+    val availableVersions: List<BoardPackageVersion> = emptyList(),
 )
 
 @Serializable

@@ -87,6 +87,8 @@ fun SerialMonitorScreen(
         }
     }
 
+    val selectedDevice = usbDevices.firstOrNull { it.deviceId == selectedDeviceId } ?: usbDevices.firstOrNull()
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -107,7 +109,7 @@ fun SerialMonitorScreen(
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                IconButton(onClick = onRefreshDevices) {
+                IconButton(onClick = onRefreshDevices, modifier = Modifier.testTag("serial_refresh_button")) {
                     Icon(Icons.Default.Refresh, contentDescription = "Scan USB devices")
                 }
                 if (isConnected) {
@@ -115,12 +117,13 @@ fun SerialMonitorScreen(
                         Text("Disconnect")
                     }
                 } else {
+                    val needsPermission = selectedDevice != null && !selectedDevice.hasPermission
                     Button(
                         onClick = { onConnect(settings.serialBaudRate) },
                         enabled = usbDevices.isNotEmpty(),
                         modifier = Modifier.testTag("serial_connect_button"),
                     ) {
-                        Text("Connect")
+                        Text(if (needsPermission) "Grant & Connect" else "Connect")
                     }
                 }
             }
@@ -155,7 +158,9 @@ fun SerialMonitorScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 usbDevices.forEach { dev ->
-                    val selected = dev.deviceId == selectedDeviceId
+                    val selected = dev.deviceId == (selectedDevice?.deviceId)
+                    val vidHex = dev.vendorId.toString(16).padStart(4, '0').uppercase()
+                    val pidHex = dev.productId.toString(16).padStart(4, '0').uppercase()
                     FilterChip(
                         selected = selected,
                         onClick = {
@@ -163,7 +168,10 @@ fun SerialMonitorScreen(
                             if (!dev.hasPermission) onRequestPermission(dev.deviceId)
                         },
                         label = {
-                            Text("${dev.productName} (${dev.driverKind.label})${if (!dev.hasPermission) " [Grant]" else ""}")
+                            Text(
+                                "${dev.productName} (${dev.driverKind.label} $vidHex:$pidHex)" +
+                                    if (!dev.hasPermission) " [Tap to Grant]" else "",
+                            )
                         },
                     )
                 }
