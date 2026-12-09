@@ -262,17 +262,286 @@ jobs:
             /tmp/ardroid-${{ matrix.ctng_target }}-sysroot.tar.xz
             /tmp/ardroid-${{ matrix.ctng_target }}.sha256
 
+  build-avr-arm-bionic-toolchain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ctng_sample: avr
+            triple: avr
+            jni_prefix: libavr
+            artifact_name: avr-aarch64-linux-android
+          - ctng_sample: arm-none-eabi
+            triple: arm-none-eabi
+            jni_prefix: libarm_none_eabi
+            artifact_name: arm-none-eabi-aarch64-linux-android
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install Canadian-Cross host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake bison build-essential cmake curl flex gawk \
+            git gperf help2man libncurses-dev libtool-bin pkg-config \
+            python3 texinfo unzip xz-utils zip zlib1g-dev libzstd-dev
+
+      - name: Setup Android NDK r27c
+        run: |
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" "ndk;27.3.13750724"
+          NDK_TOOLCHAIN="$SDK_DIR/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "NDK_TOOLCHAIN=$NDK_TOOLCHAIN" >> "$GITHUB_ENV"
+
+      - name: Build upstream crosstool-NG (1.27.0)
+        run: |
+          git clone --depth 1 --branch crosstool-ng-1.27.0 \
+            https://github.com/crosstool-ng/crosstool-ng.git /tmp/ctng
+          cd /tmp/ctng
+          ./bootstrap
+          ./configure --enable-local
+          make -j"$(nproc)"
+
+      - name: Configure and build Canadian-cross ${{ matrix.triple }} for aarch64-linux-android
+        env:
+          API: ${{ inputs.android_api_level }}
+          CTNG_SAMPLE: ${{ matrix.ctng_sample }}
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          mkdir -p /tmp/ndk-ctng-host/bin /tmp/ctng-build
+          cat > /tmp/ndk-ctng-host/bin/aarch64-linux-android-gcc <<EOF
+          #!/usr/bin/env bash
+          ARGS=()
+          IS_SHARED=0
+          for a in "\$@"; do
+            if [ "\$a" = "-shared" ] || [ "\$a" = "-r" ]; then
+              IS_SHARED=1
+            fi
+          done
+          for a in "\$@"; do
+            if [ "\$IS_SHARED" -eq 1 ] && [ "\$a" = "-pie" ]; then
+              continue
+            fi
+            ARGS+=("\$a")
+          done
+          exec "${NDK_TOOLCHAIN}/aarch64-linux-android${API}-clang" "\${ARGS[@]}"
+          EOF
+          cat > /tmp/ndk-ctng-host/bin/aarch64-linux-android-g++ <<EOF
+          #!/usr/bin/env bash
+          ARGS=()
+          IS_SHARED=0
+          for a in "\$@"; do
+            if [ "\$a" = "-shared" ] || [ "\$a" = "-r" ]; then
+              IS_SHARED=1
+            fi
+          done
+          for a in "\$@"; do
+            if [ "\$IS_SHARED" -eq 1 ] && [ "\$a" = "-pie" ]; then
+              continue
+            fi
+            ARGS+=("\$a")
+          done
+          exec "${NDK_TOOLCHAIN}/aarch64-linux-android${API}-clang++" "\${ARGS[@]}"
+          EOF
+          chmod +x /tmp/ndk-ctng-host/bin/aarch64-linux-android-gcc /tmp/ndk-ctng-host/bin/aarch64-linux-android-g++
+          ln -sf /tmp/ndk-ctng-host/bin/aarch64-linux-android-gcc /tmp/ndk-ctng-host/bin/aarch64-linux-android-cc
+          ln -sf /tmp/ndk-ctng-host/bin/aarch64-linux-android-g++ /tmp/ndk-ctng-host/bin/aarch64-linux-android-c++
+          for tool in ar ranlib nm objcopy objdump readelf strip strings; do
+            ln -sf "${NDK_TOOLCHAIN}/llvm-${tool}" "/tmp/ndk-ctng-host/bin/aarch64-linux-android-${tool}"
+          done
+          ln -sf "${NDK_TOOLCHAIN}/ld.lld" /tmp/ndk-ctng-host/bin/aarch64-linux-android-ld
+
+          cd /tmp/ctng-build
+          /tmp/ctng/ct-ng "$CTNG_SAMPLE"
+          sed -i 's/^CT_CROSS=y$/# CT_CROSS is not set/' .config
+          sed -i 's/^CT_STRIP_HOST_TOOLCHAIN_EXECUTABLES=y$/# CT_STRIP_HOST_TOOLCHAIN_EXECUTABLES is not set/' .config
+          cat >> .config <<EOF
+          CT_CANADIAN=y
+          CT_HOST="aarch64-linux-android"
+          CT_HOST_PREFIX="/tmp/ndk-ctng-host/bin/aarch64-linux-android-"
+          CT_HOST_SUFFIX=""
+          CT_EXTRA_CFLAGS_FOR_HOST="-fPIE -O2 -D__ANDROID_API__=${API}"
+          CT_EXTRA_CXXFLAGS_FOR_HOST="-fPIE -O2 -D__ANDROID_API__=${API}"
+          CT_EXTRA_LDFLAGS_FOR_HOST="-pie -static-libstdc++ -Wl,-z,max-page-size=16384"
+          # CT_STATIC_TOOLCHAIN is not set
+          EOF
+          /tmp/ctng/ct-ng olddefconfig
+          export PATH="/tmp/ndk-ctng-host/bin:${NDK_TOOLCHAIN}:${PATH}"
+          export CC_FOR_HOST="/tmp/ndk-ctng-host/bin/aarch64-linux-android-gcc"
+          export CXX_FOR_HOST="/tmp/ndk-ctng-host/bin/aarch64-linux-android-g++"
+          export AR_FOR_HOST="${NDK_TOOLCHAIN}/llvm-ar"
+          export RANLIB_FOR_HOST="${NDK_TOOLCHAIN}/llvm-ranlib"
+          export STRIP_FOR_HOST="${NDK_TOOLCHAIN}/llvm-strip"
+          if ! /tmp/ctng/ct-ng build; then
+            echo "crosstool-NG build failed for $CTNG_SAMPLE; last 120 lines:"
+            tail -n 120 /tmp/ctng-build/build.log || true
+            exit 1
+          fi
+
+      - name: Verify Bionic PIE ELF headers & package jniLibs + sysroot for ${{ matrix.triple }}
+        env:
+          TRIPLE: ${{ matrix.triple }}
+          JNI_PREFIX: ${{ matrix.jni_prefix }}
+        run: |
+          OUT_BIN_DIR="$(find /tmp/ctng-build/builds -maxdepth 2 -type d -name "${TRIPLE}*" | head -n 1)"
+          READELF="${NDK_TOOLCHAIN}/llvm-readelf"
+          JNI_STAGE="/tmp/bionic-jni-stage/jniLibs/arm64-v8a"
+          SYSROOT_STAGE="/tmp/bionic-sysroot-stage/${TRIPLE}-sysroot"
+          mkdir -p "$JNI_STAGE" "$SYSROOT_STAGE"
+
+          verify_bionic_pie() {
+            local bin_path="$1"
+            "$READELF" -h -l -d "$bin_path" > /tmp/elf-check.txt
+            grep -q "Type:.*DYN" /tmp/elf-check.txt
+            grep -q "Machine:.*AArch64" /tmp/elf-check.txt
+            grep -q "/system/bin/linker64" /tmp/elf-check.txt
+            grep -q "LOAD.*0x4000" /tmp/elf-check.txt
+            if grep -qE "/lib/ld-linux|libc\.so\.6|libstdc\+\+\.so" /tmp/elf-check.txt; then
+              echo "::error::Desktop glibc reference detected in $bin_path"
+              exit 1
+            fi
+          }
+
+          for suffix in g++ gcc gcc-ar objcopy size; do
+            BIN_PATH="$(find "$OUT_BIN_DIR/bin" -maxdepth 1 -type f -name "${TRIPLE}-$suffix" | head -n 1)"
+            [ -n "$BIN_PATH" ] || { echo "::error::Missing ${TRIPLE}-$suffix"; exit 1; }
+            verify_bionic_pie "$BIN_PATH"
+            JNI_BASE="${JNI_PREFIX}_$(echo "$suffix" | tr '-' '_' | sed 's/++/pp/g').so"
+            cp "$BIN_PATH" "$JNI_STAGE/$JNI_BASE"
+          done
+
+          for internal_tool in cc1 cc1plus collect2; do
+            TOOL_PATH="$(find "$OUT_BIN_DIR/libexec" -type f -name "$internal_tool" | head -n 1)"
+            [ -n "$TOOL_PATH" ] || continue
+            verify_bionic_pie "$TOOL_PATH"
+            cp "$TOOL_PATH" "$JNI_STAGE/${JNI_PREFIX}_${internal_tool}.so"
+          done
+
+          for binutil in as ld ar; do
+            TOOL_PATH="$(find "$OUT_BIN_DIR" -path "*/${TRIPLE}/bin/$binutil" -type f | head -n 1)"
+            [ -n "$TOOL_PATH" ] || continue
+            verify_bionic_pie "$TOOL_PATH"
+            cp "$TOOL_PATH" "$JNI_STAGE/${JNI_PREFIX}_${binutil}.so"
+          done
+
+          [ -d "$OUT_BIN_DIR/$TRIPLE/include" ] && mkdir -p "$SYSROOT_STAGE/$TRIPLE" && cp -a "$OUT_BIN_DIR/$TRIPLE/include" "$SYSROOT_STAGE/$TRIPLE/"
+          [ -d "$OUT_BIN_DIR/$TRIPLE/lib" ] && mkdir -p "$SYSROOT_STAGE/$TRIPLE" && cp -a "$OUT_BIN_DIR/$TRIPLE/lib" "$SYSROOT_STAGE/$TRIPLE/"
+          [ -d "$OUT_BIN_DIR/lib/gcc" ] && mkdir -p "$SYSROOT_STAGE/lib" && cp -a "$OUT_BIN_DIR/lib/gcc" "$SYSROOT_STAGE/lib/"
+          find "$SYSROOT_STAGE" -type f -name "*.la" -delete || true
+
+          tar -cJf "/tmp/ardroid-${TRIPLE}-jnilibs-arm64.tar.xz" -C /tmp/bionic-jni-stage jniLibs
+          tar -cJf "/tmp/ardroid-${TRIPLE}-sysroot.tar.xz" -C /tmp/bionic-sysroot-stage "${TRIPLE}-sysroot"
+
+      - name: Upload ${{ matrix.triple }} Bionic Artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            /tmp/ardroid-${{ matrix.triple }}-jnilibs-arm64.tar.xz
+            /tmp/ardroid-${{ matrix.triple }}-sysroot.tar.xz
+
+  build-offline-sdk-bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install archive tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl python3 tar unzip xz-utils bzip2 binutils
+
+      - name: Fetch & strip upstream Arduino Cores + ESP32 chip SDKs into executable-free .tar.xz
+        run: |
+          mkdir -p /tmp/offline-sdk/work /tmp/offline-sdk/out
+          cd /tmp/offline-sdk/work
+
+          strip_exec_elf() {
+            local dir="$1"
+            find "$dir" -type f | while read -r f; do
+              if head -c 4 "$f" | grep -q $'\x7fELF'; then
+                if readelf -h "$f" 2>/dev/null | grep -qE "Type:.*(EXEC|DYN)"; then
+                  rm -f "$f"
+                fi
+              fi
+            done
+          }
+
+          curl -fsSL https://downloads.arduino.cc/cores/avr-1.8.6.tar.bz2 -o avr.tar.bz2
+          mkdir -p avr_core && tar -xjf avr.tar.bz2 -C avr_core --strip-components=1
+          strip_exec_elf avr_core
+          tar -cJf /tmp/offline-sdk/out/arduino-avr-core.tar.xz -C avr_core .
+
+          curl -fsSL https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json -o rp_index.json
+          RP_URL="$(python3 -c "import json; d=json.load(open('rp_index.json')); p=d['packages'][0]['platforms'][0]; print(p['url'])")"
+          curl -fsSL "$RP_URL" -o rp.tar.gz || curl -fsSL "$RP_URL" -o rp.zip
+          mkdir -p rp_core
+          if file rp.* | grep -qi zip; then unzip -q rp.* -d rp_core; else tar -xf rp.* -C rp_core --strip-components=1; fi
+          strip_exec_elf rp_core
+          tar -cJf /tmp/offline-sdk/out/rp2040-core.tar.xz -C rp_core .
+
+          curl -fsSL https://espressif.github.io/arduino-esp32/package_esp32_index.json -o esp_index.json
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          idx = json.load(open("esp_index.json"))
+          pkg = idx["packages"][0]
+          plat = pkg["platforms"][0]
+          subprocess.check_call(["curl", "-fsSL", plat["url"], "-o", "esp32-core.zip"])
+          subprocess.check_call(["unzip", "-q", "esp32-core.zip", "-d", "esp32_core_raw"])
+          # Flatten top directory if present
+          sub = [p for p in pathlib.Path("esp32_core_raw").iterdir() if p.is_dir()]
+          src_root = sub[0] if len(sub) == 1 else pathlib.Path("esp32_core_raw")
+          for dep in plat.get("toolsDependencies", []):
+              tname = dep["name"]
+              if tname in ("esp32-libs", "esp32s2-libs", "esp32s3-libs", "esp32c3-libs", "esp32c6-libs"):
+                  for tool in pkg["tools"]:
+                      if tool["name"] == tname and tool["version"] == dep["version"]:
+                          sys = tool["systems"][0]
+                          url = sys["url"]
+                          fname = f"{tname}.tar.xz"
+                          subprocess.check_call(["curl", "-fsSL", url, "-o", fname])
+                          out_dir = pathlib.Path(f"sdk_{tname}")
+                          out_dir.mkdir(exist_ok=True)
+                          subprocess.check_call(["tar", "-xf", fname, "-C", str(out_dir)])
+                          break
+          PY
+          ESP_SUB="$(find esp32_core_raw -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          strip_exec_elf "$ESP_SUB"
+          tar -cJf /tmp/offline-sdk/out/esp32-core.tar.xz -C "$ESP_SUB" .
+          for chip in esp32 esp32s2 esp32s3 esp32c3 esp32c6; do
+            SDK_SRC="$(find "sdk_${chip}-libs" -type f -path "*/flags/defines" | head -n 1 | xargs -r dirname | xargs -r dirname)"
+            if [ -n "$SDK_SRC" ]; then
+              strip_exec_elf "$SDK_SRC"
+              tar -cJf "/tmp/offline-sdk/out/${chip}-libs.tar.xz" -C "$SDK_SRC" .
+            fi
+          done
+          ls -lh /tmp/offline-sdk/out
+
+      - name: Upload Offline SDK Archives
+        uses: actions/upload-artifact@v6
+        with:
+          name: offline-sdk-bundle
+          path: /tmp/offline-sdk/out/*.tar.xz
+
   publish-release:
     if: ${{ inputs.publish_release }}
-    needs: build-esp-bionic-toolchain
+    needs: [build-esp-bionic-toolchain, build-avr-arm-bionic-toolchain, build-offline-sdk-bundle]
     runs-on: ubuntu-24.04
     steps:
-      - name: Download built Bionic toolchain artifacts
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Download built Bionic toolchain & SDK artifacts
         uses: actions/download-artifact@v5
         with:
           path: /tmp/release-assets
 
-      - name: Prepare GitHub Release assets and manifest
+      - name: Prepare GitHub Release assets and offline bundle manifest
         env:
           TAG: bionic-esp32-${{ inputs.esp_toolchain_tag }}
         run: |
@@ -280,12 +549,15 @@ jobs:
           find /tmp/release-assets -type f -name "*.tar.xz" -exec mv {} /tmp/release-flat/ \;
           cd /tmp/release-flat
           sha256sum *.tar.xz > SHA256SUMS.txt
+          cp "$GITHUB_WORKSPACE/app/src/main/assets/ardroid_offline/offline_bundle_manifest.json" /tmp/release-flat/offline_bundle_manifest.json
           python3 - <<'PY'
           import hashlib, json, os, pathlib
           root = pathlib.Path("/tmp/release-flat")
           entries = []
+          sums = {}
           for p in sorted(root.glob("*.tar.xz")):
               h = hashlib.sha256(p.read_bytes()).hexdigest()
+              sums[p.name] = h
               entries.append({
                   "fileName": p.name,
                   "sizeBytes": p.stat().st_size,
@@ -299,10 +571,17 @@ jobs:
               "archives": entries,
           }
           (root / "bionic-toolchain-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+          offline_manifest = json.loads((root / "offline_bundle_manifest.json").read_text())
+          for item in offline_manifest.get("archives", []):
+              fname = pathlib.Path(item["assetPath"]).name
+              if fname in sums:
+                  item["sha256"] = sums[fname]
+          (root / "offline_bundle_manifest.json").write_text(json.dumps(offline_manifest, indent=2) + "\n")
           PY
           cat /tmp/release-flat/bionic-toolchain-manifest.json
 
-      - name: Publish Bionic toolchain GitHub Release
+      - name: Publish Bionic toolchain & offline SDK GitHub Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: bionic-esp32-${{ inputs.esp_toolchain_tag }}
@@ -311,6 +590,6 @@ jobs:
             gh release upload "$TAG" /tmp/release-flat/* --clobber
           else
             gh release create "$TAG" /tmp/release-flat/* \
-              --title "ARDROID Bionic ESP32 Toolchain (${{ inputs.esp_toolchain_tag }})" \
-              --notes "Android AArch64 Bionic PIE (ET_DYN, /system/bin/linker64, 16KB page aligned) Xtensa & RISC-V toolchains + executable-free sysroots."
+              --title "ARDROID Bionic Toolchain & Offline SDK Bundle (${{ inputs.esp_toolchain_tag }})" \
+              --notes "Android AArch64 Bionic PIE (ET_DYN, /system/bin/linker64, 16KB page aligned) Xtensa, RISC-V, AVR & ARM compilers + executable-free sysroots & SDK cores."
           fi

@@ -5,6 +5,8 @@ import com.example.ardroid.boardmanager.PackageIndexParser
 import com.example.ardroid.compiler.CompilerEngine
 import com.example.ardroid.compiler.Esp32PartitionBuilder
 import com.example.ardroid.core.model.BoardSpec
+import com.example.ardroid.core.model.OfflineArchiveKind
+import com.example.ardroid.core.model.OfflineComponentStatus
 import com.example.ardroid.core.model.PlatformFamily
 import com.example.ardroid.core.model.ToolchainInfo
 import com.example.ardroid.core.model.ToolchainStatus
@@ -21,6 +23,7 @@ import com.example.ardroid.storage.InstalledPackageEntity
 import com.example.ardroid.storage.InstalledToolchainEntity
 import com.example.ardroid.storage.ProjectEntity
 import com.example.ardroid.storage.WorkspaceStorageManager
+import com.example.ardroid.toolchain.OfflineBootstrapManager
 import com.example.ardroid.toolchain.TargetSysrootLayout
 import com.example.ardroid.toolchain.ToolchainManager
 import com.example.ardroid.uploader.FirmwareUploader
@@ -942,6 +945,215 @@ class ArdroidPureUnitTest {
             assertEquals("esp32:xtensa-esp32-elf-gcc", ToolchainManager.canonicalIdFor("esp32:xtensa-esp32s3-elf-gcc"))
             assertEquals("esp32:xtensa-esp32-elf-gcc", ToolchainManager.canonicalIdFor("esp32:esp-x32"))
             assertEquals("esp32:riscv32-esp-elf-gcc", ToolchainManager.canonicalIdFor("esp32:esp-rv32"))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `offline bundle manifest parses and bundled esp32 partition csvs compile cleanly`() {
+        val manifestFile = File("src/main/assets/ardroid_offline/offline_bundle_manifest.json")
+        assertTrue("Expected offline_bundle_manifest.json at ${manifestFile.absolutePath}", manifestFile.isFile)
+        val manifest = OfflineBootstrapManager.parseManifest(manifestFile.readText())
+        assertTrue(manifest.archives.any { it.kind == OfflineArchiveKind.PARTITIONS && !it.optional })
+        assertTrue(manifest.archives.any { it.kind == OfflineArchiveKind.SYSROOT && it.toolchainId == "arduino:avr-gcc" })
+        assertTrue(manifest.archives.any { it.kind == OfflineArchiveKind.SYSROOT && it.toolchainId == "rp2040:arm-none-eabi-gcc" })
+        assertTrue(manifest.archives.any { it.kind == OfflineArchiveKind.CHIP_SDK_LIBS && it.architecture == "esp32s3" })
+        assertTrue(manifest.archives.any { it.kind == OfflineArchiveKind.CHIP_SDK_LIBS && it.architecture == "esp32c6" })
+
+        val partDir = File("src/main/assets/ardroid_offline/partitions")
+        for (name in listOf("default.csv", "default_8MB.csv", "huge_app.csv", "min_spiffs.csv")) {
+            val csv = File(partDir, name)
+            assertTrue("Missing partition asset $name", csv.isFile)
+            val bin = Esp32PartitionBuilder.buildBinaryFromCsv(csv.readText())
+            assertEquals("Partition binary for $name must be 3072 bytes", 3072, bin.size)
+        }
+    }
+
+    @Test
+    fun `offline bootstrap strips elf executables from filesDir while preserving crt objects and static libs`() {
+        val tempRoot = Files.createTempDirectory("ardroid_wx_strip").toFile()
+        try {
+            val hdrDir = File(tempRoot, "xtensa-esp-elf/include").apply { mkdirs() }
+            val headerFile = File(hdrDir, "Arduino.h").apply { writeText("#pragma once\n") }
+            val libDir = File(tempRoot, "xtensa-esp-elf/lib").apply { mkdirs() }
+
+            // ELF ET_REL (e_type = 1) object file (CRT object - MUST BE KEPT)
+            val crtObj = File(libDir, "crtbegin.o").apply {
+                writeBytes(ByteArray(32).apply {
+                    this[0] = 0x7F; this[1] = 'E'.code.toByte(); this[2] = 'L'.code.toByte(); this[3] = 'F'.code.toByte()
+                    this[5] = 1 // little-endian
+                    this[16] = 1; this[17] = 0 // ET_REL
+                })
+            }
+            // ar static library (MUST BE KEPT)
+            val staticLib = File(libDir, "libc.a").apply { writeText("!<arch>\ndummy") }
+            // Desktop ELF ET_EXEC (e_type = 2) executable (MUST BE STRIPPED)
+            val etExec = File(libDir, "cc1plus").apply {
+                writeBytes(ByteArray(32).apply {
+                    this[0] = 0x7F; this[1] = 'E'.code.toByte(); this[2] = 'L'.code.toByte(); this[3] = 'F'.code.toByte()
+                    this[5] = 1
+                    this[16] = 2; this[17] = 0 // ET_EXEC
+                })
+            }
+            // Shared / PIE ELF ET_DYN (e_type = 3) (MUST BE STRIPPED)
+            val etDyn = File(libDir, "libxtensa_esp32s3.so").apply {
+                writeBytes(ByteArray(32).apply {
+                    this[0] = 0x7F; this[1] = 'E'.code.toByte(); this[2] = 'L'.code.toByte(); this[3] = 'F'.code.toByte()
+                    this[5] = 1
+                    this[16] = 3; this[17] = 0 // ET_DYN
+                })
+            }
+
+            val strippedCount = OfflineBootstrapManager.stripNonDataElfExecutables(tempRoot)
+            assertEquals(2, strippedCount)
+            assertFalse(etExec.exists())
+            assertFalse(etDyn.exists())
+            assertTrue(crtObj.exists())
+            assertTrue(staticLib.exists())
+            assertTrue(headerFile.exists())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `offline readiness evaluator accurately distinguishes full partial unbundled and incompatible states`() {
+        val bionicElf = ElfInspection(true, true, 0xB7, "ELF64 AArch64 | ET_DYN(PIE) | PT_INTERP=/system/bin/linker64 | Align=16KB")
+        val glibcElf = ElfInspection(true, false, 0xB7, "ELF64 AArch64 | ET_EXEC(non-PIE) | PT_INTERP=/lib/ld-linux-aarch64.so.1 | Align=64KB")
+        val okProbe = NativeExecResult(true, true, true, 0, 0, "", "xtensa-esp-elf-g++ 15.2.0")
+        val wxFailProbe = NativeExecResult(true, true, false, 127, 13, "execve() blocked by SELinux W^X", "")
+
+        val ready = OfflineBootstrapManager.evaluateTargetReadiness(
+            targetId = "esp32s3",
+            displayName = "ESP32-S3",
+            familyLabel = "ESP32-S3",
+            compilerExec = File("/data/app/lib/arm64/libxtensa_esp_elf_gpp.so"),
+            elfInfo = bionicElf,
+            execProbe = okProbe,
+            stagesReady = true,
+            sysrootReady = true,
+            coreReady = true,
+            sdkLibsReady = true,
+            builtinFallbackUsed = false,
+            smokeTestPassed = true,
+            smokeTestSummary = "GNU Bionic stages compiled smoke.o",
+            requiredCompilerName = "xtensa-esp-elf-g++",
+            requiredSysrootLabel = "xtensa-esp-elf",
+            requiredPackageId = "esp32:esp32",
+            requiredSdkLibsLabel = "esp32s3-libs",
+            dynPluginMcu = "esp32s3",
+            dynPluginReady = true,
+        )
+        assertEquals(OfflineComponentStatus.VERIFIED_READY, ready.status)
+        assertTrue(ready.missingItems.isEmpty())
+
+        val partialBuiltIn = OfflineBootstrapManager.evaluateTargetReadiness(
+            targetId = "avr",
+            displayName = "Arduino AVR",
+            familyLabel = "AVR",
+            compilerExec = null,
+            elfInfo = null,
+            execProbe = null,
+            stagesReady = false,
+            sysrootReady = false,
+            coreReady = false,
+            sdkLibsReady = true,
+            builtinFallbackUsed = true,
+            smokeTestPassed = true,
+            smokeTestSummary = "Built-in libardroid_avrcc.so -> Intel HEX (180B flash)",
+            requiredCompilerName = "avr-g++",
+            requiredSysrootLabel = "avr",
+            requiredPackageId = "arduino:avr",
+            requiredSdkLibsLabel = "",
+        )
+        assertEquals(OfflineComponentStatus.PARTIAL_MISSING_RESOURCES, partialBuiltIn.status)
+        assertTrue(partialBuiltIn.smokeTestPassed)
+
+        val unbundled = OfflineBootstrapManager.evaluateTargetReadiness(
+            targetId = "esp32c6",
+            displayName = "ESP32-C6",
+            familyLabel = "ESP32-C6",
+            compilerExec = null,
+            elfInfo = null,
+            execProbe = null,
+            stagesReady = false,
+            sysrootReady = false,
+            coreReady = false,
+            sdkLibsReady = false,
+            builtinFallbackUsed = false,
+            smokeTestPassed = false,
+            smokeTestSummary = "",
+            requiredCompilerName = "riscv32-esp-elf-g++",
+            requiredSysrootLabel = "riscv32-esp-elf",
+            requiredPackageId = "esp32:esp32",
+            requiredSdkLibsLabel = "esp32c6-libs",
+        )
+        assertEquals(OfflineComponentStatus.NOT_BUNDLED_IN_APK, unbundled.status)
+
+        val incompatible = OfflineBootstrapManager.evaluateTargetReadiness(
+            targetId = "esp32",
+            displayName = "ESP32",
+            familyLabel = "ESP32",
+            compilerExec = File("/data/user/0/files/xtensa-esp32-elf-g++"),
+            elfInfo = glibcElf,
+            execProbe = wxFailProbe,
+            stagesReady = true,
+            sysrootReady = true,
+            coreReady = true,
+            sdkLibsReady = true,
+            builtinFallbackUsed = false,
+            smokeTestPassed = false,
+            smokeTestSummary = "",
+            requiredCompilerName = "xtensa-esp-elf-g++",
+            requiredSysrootLabel = "xtensa-esp-elf",
+            requiredPackageId = "esp32:esp32",
+            requiredSdkLibsLabel = "esp32-libs",
+        )
+        assertEquals(OfflineComponentStatus.INCOMPATIBLE, incompatible.status)
+    }
+
+    @Test
+    fun `avr and arm none eabi sysroot layouts and jni stage names resolve cleanly`() {
+        val tempRoot = Files.createTempDirectory("ardroid_avr_arm_sysroot").toFile()
+        try {
+            val avrSysroot = File(tempRoot, "avr-sysroot")
+            File(avrSysroot, "avr/include/avr").apply {
+                mkdirs()
+                File(this, "io.h").writeText("/* io.h */\n")
+            }
+            File(avrSysroot, "avr/lib/avr5").apply {
+                mkdirs()
+                File(this, "crtatmega328p.o").writeBytes(byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()))
+            }
+
+            val avrLayout = ToolchainManager.inspectSysrootRoots(
+                candidateRoots = listOf(tempRoot),
+                targetTriples = listOf("avr"),
+                mcuMultilibHints = listOf("avr5"),
+            )
+            assertNotNull(avrLayout)
+            assertTrue(avrLayout!!.libDirs.first().endsWith(File("avr5")))
+
+            val armSysroot = File(tempRoot, "arm-none-eabi-sysroot")
+            File(armSysroot, "arm-none-eabi/include/c++/12.3.0/arm-none-eabi").mkdirs()
+            File(armSysroot, "arm-none-eabi/lib/thumb/v8-m.main+fp/hard").apply {
+                mkdirs()
+                File(this, "crt0.o").writeBytes(byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()))
+            }
+
+            val rp2350Layout = ToolchainManager.inspectSysrootRoots(
+                candidateRoots = listOf(tempRoot),
+                targetTriples = listOf("arm-none-eabi"),
+                mcuMultilibHints = listOf("thumb/v8-m.main+fp/hard"),
+            )
+            assertNotNull(rp2350Layout)
+            assertTrue(rp2350Layout!!.crtObjects.containsKey("crt0.o"))
+
+            assertEquals(listOf("arm-none-eabi-cc1plus", "libarm_none_eabi_cc1plus.so"),
+                ToolchainManager.companionToolCandidates("libarm_none_eabi_gpp.so", "cc1plus"))
+            assertEquals(listOf("avr-ld", "libavr_ld.so"),
+                ToolchainManager.companionToolCandidates("libavr_gpp.so", "ld"))
         } finally {
             tempRoot.deleteRecursively()
         }

@@ -60,6 +60,7 @@ import androidx.navigation.compose.rememberNavController
 import com.example.ardroid.ui.screens.BoardsScreen
 import com.example.ardroid.ui.screens.EditorScreen
 import com.example.ardroid.ui.screens.LibrariesScreen
+import com.example.ardroid.ui.screens.OfflineSetupDialog
 import com.example.ardroid.ui.screens.ProjectsScreen
 import com.example.ardroid.ui.screens.SerialMonitorScreen
 import com.example.ardroid.ui.screens.SettingsScreen
@@ -121,6 +122,11 @@ fun ArdroidApp(
     val packageTaskStatus by viewModel.packageTaskStatus.collectAsStateWithLifecycle()
     val storageSummary by viewModel.storageSummary.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
+    val isRunningOfflineSetup by viewModel.isRunningOfflineSetup.collectAsStateWithLifecycle()
+    val offlineSetupProgress by viewModel.offlineSetupProgress.collectAsStateWithLifecycle()
+    val offlineSetupStatusText by viewModel.offlineSetupStatusText.collectAsStateWithLifecycle()
+    val offlineSetupReport by viewModel.offlineSetupReport.collectAsStateWithLifecycle()
+    val showOfflineSetupDialog by viewModel.showOfflineSetupDialog.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val navController = rememberNavController()
@@ -383,12 +389,14 @@ fun ArdroidApp(
                                         toolchains = toolchains,
                                         capabilityReport = capabilityReport,
                                         api36PocReport = api36PocReport,
+                                        offlineSetupReport = offlineSetupReport,
                                         isRunningPoc = isRunningPoc,
                                         isOnline = isOnline,
                                         taskProgress = packageTaskProgress,
                                         taskStatus = packageTaskStatus,
                                         onReProbe = viewModel::reProbeToolchains,
                                         onRunApi36Poc = viewModel::runApi36ExecutionPoc,
+                                        onOpenOfflineSetup = viewModel::openOfflineSetupDialog,
                                         onInstallToolchain = viewModel::installToolchain,
                                         onInstallSysroot = viewModel::installBionicSysroot,
                                         onRemoveToolchain = viewModel::removeToolchain,
@@ -437,6 +445,7 @@ fun ArdroidApp(
                                                 viewModel.reProbeToolchains()
                                             }
                                         },
+                                        onReRunOfflineSetup = { viewModel.reRunOfflineSetup(forceReextract = true) },
                                         onClearBuildArtifacts = viewModel::clearBuildArtifacts,
                                         onClearTempCache = viewModel::clearTempCache,
                                     )
@@ -445,6 +454,17 @@ fun ArdroidApp(
                         }
                     }
                 }
+            }
+
+            if (showOfflineSetupDialog) {
+                OfflineSetupDialog(
+                    isRunning = isRunningOfflineSetup,
+                    progress = offlineSetupProgress,
+                    statusText = offlineSetupStatusText,
+                    report = offlineSetupReport,
+                    onRetrySetup = { viewModel.reRunOfflineSetup(forceReextract = true) },
+                    onContinueOffline = viewModel::dismissOfflineSetupDialog,
+                )
             }
         }
     }

@@ -47,6 +47,7 @@ fun SettingsScreen(
     onSetAutoSave: (Boolean) -> Unit,
     onSetAutoIndent: (Boolean) -> Unit,
     onSetCustomToolchainDir: (String) -> Unit,
+    onReRunOfflineSetup: () -> Unit = {},
     onClearBuildArtifacts: () -> Unit,
     onClearTempCache: () -> Unit,
 ) {
@@ -179,6 +180,12 @@ fun SettingsScreen(
                         ) {
                             Text("Clear Temp Cache")
                         }
+                    }
+                    Button(
+                        onClick = onReRunOfflineSetup,
+                        modifier = Modifier.fillMaxWidth().testTag("rerun_offline_setup_button"),
+                    ) {
+                        Text("Re-run Offline Bundle Setup & Smoke Tests")
                     }
                 }
             }

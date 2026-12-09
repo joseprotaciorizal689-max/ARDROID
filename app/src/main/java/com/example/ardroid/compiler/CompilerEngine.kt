@@ -432,15 +432,87 @@ class CompilerEngine(
                     )
                 }
             } else {
-                // Arduino / C++ direct compilation via resolved GCC toolchain
-                val cCompiler = resolveCompanionTool(compilerExec, "gcc", customToolchainDir) ?: compilerExec
+                // Arduino / C++ direct compilation via resolved GCC toolchain (supports both standard layout and flat jniLibs Bionic stages)
+                val cCompiler = resolveCompanionTool(compilerExec, "gcc", customToolchainDir)
+                    ?: toolchainManager.resolveCompanionInternalTool(compilerExec, "gcc", customToolchainDir)
+                    ?: compilerExec
                 val arTool = resolveCompanionTool(compilerExec, "gcc-ar", customToolchainDir)
                     ?: resolveCompanionTool(compilerExec, "ar", customToolchainDir)
+                    ?: toolchainManager.resolveCompanionInternalTool(compilerExec, "ar", customToolchainDir)
                 val objcopyExec = resolveCompanionTool(compilerExec, "objcopy", customToolchainDir)
+                    ?: toolchainManager.resolveCompanionInternalTool(compilerExec, "objcopy", customToolchainDir)
                 val sizeTool = resolveCompanionTool(compilerExec, "size", customToolchainDir)
+                    ?: toolchainManager.resolveCompanionInternalTool(compilerExec, "size", customToolchainDir)
+
+                val hasStandardDriverLayout = compilerExec.parentFile?.let { File(it, "cc1plus").isFile } == true ||
+                    compilerExec.parentFile?.parentFile?.let { root ->
+                        File(root, "libexec").walkTopDown().maxDepth(4).any { it.isFile && it.name == "cc1plus" }
+                    } == true
+                val stageCc1Plus = toolchainManager.resolveCompanionInternalTool(compilerExec, "cc1plus", customToolchainDir)
+                val stageCc1 = toolchainManager.resolveCompanionInternalTool(compilerExec, "cc1", customToolchainDir)
+                val stageAs = toolchainManager.resolveCompanionInternalTool(compilerExec, "as", customToolchainDir)
+                val stageLd = toolchainManager.resolveCompanionInternalTool(compilerExec, "ld", customToolchainDir)
+                val useDirectStages = !hasStandardDriverLayout &&
+                    ToolchainManager.isJniPackagedBinary(compilerExec) &&
+                    stageCc1Plus != null && stageAs != null && stageLd != null
+
+                if (!hasStandardDriverLayout && ToolchainManager.isJniPackagedBinary(compilerExec) && !useDirectStages) {
+                    val missingStages = buildList {
+                        if (stageCc1Plus == null) add("cc1plus (lib*_cc1plus.so)")
+                        if (stageAs == null) add("as (lib*_as.so)")
+                        if (stageLd == null) add("ld (lib*_ld.so)")
+                    }
+                    emit("[ERROR] Bionic jniLibs compiler '${compilerExec.name}' is missing required internal stages: ${missingStages.joinToString(", ")}")
+                    diagnostics.add(
+                        DiagnosticItem(
+                            file = project.activeFileRelativePath,
+                            line = 1,
+                            column = 1,
+                            severity = DiagnosticSeverity.ERROR,
+                            message = "Missing Bionic compiler stage(s): ${missingStages.joinToString(", ")}",
+                        )
+                    )
+                    return@withContext recordAndReturn(
+                        project, board, buildSystem, false, 127, startMs, console.toString(),
+                        diagnostics, artifacts, preprocessedPath, "MISSING_TOOLCHAIN",
+                    )
+                }
+
+                val isAvr = board.family == PlatformFamily.ARDUINO_AVR
+                val targetTriples = if (isAvr) listOf("avr") else listOf("arm-none-eabi")
+                val multilibHints = when {
+                    isAvr && board.mcu.contains("2560", true) -> listOf("avr6", "avr5")
+                    isAvr -> listOf("avr5", "avr4")
+                    board.mcu.equals("rp2350", true) -> listOf("thumb/v8-m.main+fp/hard", "thumb/v8-m.main+fp/softfp")
+                    else -> listOf("thumb/v6-m/nofp")
+                }
+                val targetSysroot: TargetSysrootLayout? = if (useDirectStages) {
+                    toolchainManager.discoverTargetSysroot(compilerExec, targetTriples, customToolchainDir, multilibHints)
+                } else null
+
+                if (useDirectStages && stageCc1Plus != null && stageAs != null && stageLd != null) {
+                    emit("[STAGE] Direct Bionic stage pipeline active: ${stageCc1Plus.name} -> ${stageAs.name} -> ${stageLd.name}")
+                    if (targetSysroot == null) {
+                        emit("[ERROR] Missing target C++/C sysroot headers & CRT libraries for ${targetTriples.first()}.")
+                        diagnostics.add(
+                            DiagnosticItem(
+                                file = project.activeFileRelativePath,
+                                line = 1,
+                                column = 1,
+                                severity = DiagnosticSeverity.ERROR,
+                                message = "Missing target sysroot headers & CRT for ${targetTriples.first()}",
+                            )
+                        )
+                        return@withContext recordAndReturn(
+                            project, board, buildSystem, false, 1, startMs, console.toString(),
+                            diagnostics, artifacts, preprocessedPath, "MISSING_SYSROOT",
+                        )
+                    }
+                    emit("[SYSROOT] Headers=${targetSysroot.includeDirs.size}, LibDirs=${targetSysroot.libDirs.size}, CRT=${targetSysroot.crtObjects.keys.joinToString(",")}")
+                }
 
                 val commonFlags = buildList {
-                    if (board.family == PlatformFamily.ARDUINO_AVR) {
+                    if (isAvr) {
                         add("-mmcu=${board.mcu}")
                         add("-DF_CPU=${board.cpuFreqMhz}000000L")
                         add("-DARDUINO=10819")
@@ -450,9 +522,16 @@ class CompilerEngine(
                         add("-ffunction-sections")
                         add("-fdata-sections")
                     } else {
+                        if (board.mcu.equals("rp2350", true)) {
+                            add("-mcpu=cortex-m33")
+                        } else {
+                            add("-mcpu=cortex-m0plus")
+                        }
+                        add("-mthumb")
                         add("-DF_CPU=${board.cpuFreqMhz}000000L")
                         add("-DARDUINO=10819")
                         add("-DARDUINO_${board.buildBoard}")
+                        add("-DARDUINO_ARCH_RP2040")
                         add("-Os")
                         add("-ffunction-sections")
                         add("-fdata-sections")
@@ -461,8 +540,14 @@ class CompilerEngine(
                     if (coreDir != null && coreDir.isDirectory) add("-I${coreDir.absolutePath}")
                     if (variantDir != null && variantDir.isDirectory) add("-I${variantDir.absolutePath}")
                     libIncludeDirs.forEach { add("-I${it.absolutePath}") }
+                    if (targetSysroot != null) {
+                        targetSysroot.includeDirs.forEach { dir ->
+                            add("-isystem")
+                            add(dir.absolutePath)
+                        }
+                    }
                     if (project.customBuildFlags.isNotBlank()) {
-                        addAll(project.customBuildFlags.split(Regex("\\s+")).filter { it.isNotBlank() })
+                        addAll(tokenizeArgString(project.customBuildFlags))
                     }
                     val extraFlags = platformProps["compiler.cpp.flags"]
                     if (!extraFlags.isNullOrBlank()) {
@@ -475,6 +560,68 @@ class CompilerEngine(
                     val ext = src.extension.lowercase()
                     val isAsm = ext == "s"
                     val isC = ext == "c"
+
+                    if (useDirectStages && stageCc1Plus != null && stageAs != null) {
+                        val stageFlags = buildList {
+                            when {
+                                isAsm -> Unit
+                                isC -> add("-std=gnu11")
+                                else -> {
+                                    add("-std=gnu++17")
+                                    if (isAvr) {
+                                        add("-fno-exceptions")
+                                        add("-fno-threadsafe-statics")
+                                    }
+                                }
+                            }
+                            addAll(commonFlags)
+                        }
+                        val asmFile = if (isAsm && src.extension == "s") {
+                            src
+                        } else {
+                            val tempS = File(outObj.parentFile, "${outObj.nameWithoutExtension}.s")
+                            val cc1Exec = if (isC || isAsm) (stageCc1 ?: stageCc1Plus) else stageCc1Plus
+                            val cc1Cmd = buildList {
+                                add(cc1Exec.absolutePath)
+                                add("-quiet")
+                                if (isAsm) {
+                                    add("-E")
+                                    add("-lang-asm")
+                                }
+                                addAll(filterFlagsForCc1(stageFlags))
+                                add(src.absolutePath)
+                                add("-o")
+                                add(tempS.absolutePath)
+                            }
+                            emit("[CC1] ${cc1Exec.name} ${src.name}")
+                            val ccRc = runProcessStreaming(cc1Cmd, projectRoot, ::emit)
+                            if (ccRc != 0 || !tempS.isFile) {
+                                parseGccDiagnostics(console.toString(), diagnostics)
+                                return false
+                            }
+                            tempS
+                        }
+                        val asCmd = buildList {
+                            add(stageAs.absolutePath)
+                            if (isAvr) {
+                                add("-mmcu=${board.mcu}")
+                            } else {
+                                add(if (board.mcu.equals("rp2350", true)) "-mcpu=cortex-m33" else "-mcpu=cortex-m0plus")
+                                add("-mthumb")
+                            }
+                            add(asmFile.absolutePath)
+                            add("-o")
+                            add(outObj.absolutePath)
+                        }
+                        val asRc = runProcessStreaming(asCmd, projectRoot, ::emit)
+                        if (asmFile != src) asmFile.delete()
+                        if (asRc != 0 || !outObj.isFile) {
+                            parseGccDiagnostics(console.toString(), diagnostics)
+                            return false
+                        }
+                        return true
+                    }
+
                     val cc = if (isC || isAsm) cCompiler else compilerExec
                     val cmd = buildList {
                         add(cc.absolutePath)
@@ -487,7 +634,7 @@ class CompilerEngine(
                             isC -> add("-std=gnu11")
                             else -> {
                                 add("-std=gnu++17")
-                                if (board.family == PlatformFamily.ARDUINO_AVR) {
+                                if (isAvr) {
                                     add("-fno-exceptions")
                                     add("-fno-threadsafe-statics")
                                 }
@@ -576,22 +723,73 @@ class CompilerEngine(
 
                 // Link ELF
                 val elfFile = File(buildOutDir, "${project.name}.elf")
-                val linkCmd = buildList {
-                    add(cCompiler.absolutePath)
-                    if (board.family == PlatformFamily.ARDUINO_AVR) add("-mmcu=${board.mcu}")
-                    add("-Os")
-                    add("-Wl,--gc-sections")
-                    add("-o")
-                    add(elfFile.absolutePath)
-                    objectFiles.forEach { add(it.absolutePath) }
-                    if (coreArchive.isFile) {
-                        add(coreArchive.absolutePath)
-                    } else {
-                        coreObjs.forEach { add(it.absolutePath) }
+                val linkCmd = if (useDirectStages && stageLd != null && targetSysroot != null) {
+                    buildList {
+                        add(stageLd.absolutePath)
+                        add("--gc-sections")
+                        if (isAvr) {
+                            add("-m")
+                            add(if (board.mcu.contains("2560", true)) "avr6" else "avr5")
+                        } else {
+                            val variantLd = variantDir?.listFiles()?.firstOrNull { it.isFile && it.extension.equals("ld", true) }
+                                ?: platformTxtFile?.parentFile?.let { pDir ->
+                                    File(pDir, "lib").takeIf { it.isDirectory }?.walkTopDown()?.firstOrNull {
+                                        it.isFile && it.name == "memmap_default.ld"
+                                    }
+                                }
+                            if (variantLd != null) {
+                                add("-T")
+                                add(variantLd.absolutePath)
+                            }
+                        }
+                        targetSysroot.libDirs.forEach { add("-L${it.absolutePath}") }
+                        if (isAvr) {
+                            val avrCrt = targetSysroot.libDirs.firstNotNullOfOrNull { d ->
+                                File(d, "crt${board.mcu.lowercase()}.o").takeIf { it.isFile }
+                            }
+                            if (avrCrt != null) add(avrCrt.absolutePath)
+                        } else {
+                            targetSysroot.crtObjects["crti.o"]?.let { add(it.absolutePath) }
+                            targetSysroot.crtObjects["crtbegin.o"]?.let { add(it.absolutePath) }
+                            targetSysroot.crtObjects["crt0.o"]?.let { add(it.absolutePath) }
+                        }
+                        add("--start-group")
+                        objectFiles.forEach { add(it.absolutePath) }
+                        if (coreArchive.isFile) {
+                            add(coreArchive.absolutePath)
+                        } else {
+                            coreObjs.forEach { add(it.absolutePath) }
+                        }
+                        if (!isAvr) add("-lstdc++")
+                        add("-lm")
+                        add("-lc")
+                        add("-lgcc")
+                        add("--end-group")
+                        if (!isAvr) {
+                            targetSysroot.crtObjects["crtend.o"]?.let { add(it.absolutePath) }
+                            targetSysroot.crtObjects["crtn.o"]?.let { add(it.absolutePath) }
+                        }
+                        add("-o")
+                        add(elfFile.absolutePath)
                     }
-                    add("-lm")
+                } else {
+                    buildList {
+                        add(cCompiler.absolutePath)
+                        if (isAvr) add("-mmcu=${board.mcu}")
+                        add("-Os")
+                        add("-Wl,--gc-sections")
+                        add("-o")
+                        add(elfFile.absolutePath)
+                        objectFiles.forEach { add(it.absolutePath) }
+                        if (coreArchive.isFile) {
+                            add(coreArchive.absolutePath)
+                        } else {
+                            coreObjs.forEach { add(it.absolutePath) }
+                        }
+                        add("-lm")
+                    }
                 }
-                emit("[LD] Linking ${elfFile.name}")
+                emit("[LD] Linking ${elfFile.name} (${File(linkCmd.first()).name})")
                 val linkRc = runProcessStreaming(linkCmd, projectRoot, ::emit)
                 if (linkRc != 0) {
                     parseGccDiagnostics(console.toString(), diagnostics)
@@ -606,7 +804,7 @@ class CompilerEngine(
 
                 // Generate HEX / BIN / UF2 via objcopy + native C++ UF2 generator
                 if (objcopyExec != null && elfFile.exists()) {
-                    if (board.family == PlatformFamily.ARDUINO_AVR) {
+                    if (isAvr) {
                         val hexFile = File(buildOutDir, "${project.name}.hex")
                         val ocRc = runProcessStreaming(
                             listOf(objcopyExec.absolutePath, "-O", "ihex", "-R", ".eeprom", elfFile.absolutePath, hexFile.absolutePath),

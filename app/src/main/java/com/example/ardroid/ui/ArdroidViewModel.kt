@@ -4,12 +4,15 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.ardroid.boardmanager.BoardRepository
 import com.example.ardroid.compiler.CompilerEngine
 import com.example.ardroid.core.model.BoardPackageInfo
 import com.example.ardroid.core.model.BoardSpec
 import com.example.ardroid.core.model.BuildResult
 import com.example.ardroid.core.model.LibraryInfo
+import com.example.ardroid.core.model.OfflineComponentStatus
+import com.example.ardroid.core.model.OfflineSetupReport
 import com.example.ardroid.core.model.PlatformFamily
 import com.example.ardroid.core.model.ProjectBuildSystem
 import com.example.ardroid.core.model.ProjectFileItem
@@ -30,6 +33,7 @@ import com.example.ardroid.storage.SettingsRepository
 import com.example.ardroid.storage.WorkspaceStorageManager
 import com.example.ardroid.toolchain.Api36ExecutionPocReport
 import com.example.ardroid.toolchain.EnvironmentCapabilityReport
+import com.example.ardroid.toolchain.OfflineBootstrapManager
 import com.example.ardroid.toolchain.ToolchainManager
 import com.example.ardroid.uploader.FirmwareUploader
 import com.example.ardroid.uploader.UploadResult
@@ -42,6 +46,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 class ArdroidViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -52,6 +58,15 @@ class ArdroidViewModel(application: Application) : AndroidViewModel(application)
     val boardRepo = BoardRepository(db.installedPackageDao(), storage)
     val libraryRepo = LibraryRepository(db.installedLibraryDao(), storage)
     val toolchainManager = ToolchainManager(application, db.installedToolchainDao(), storage)
+    val offlineBootstrapManager = OfflineBootstrapManager(
+        context = application,
+        storage = storage,
+        toolchainManager = toolchainManager,
+        boardRepository = boardRepo,
+        installedPackageDao = db.installedPackageDao(),
+        installedToolchainDao = db.installedToolchainDao(),
+    )
+    private val jsonCodec = Json { ignoreUnknownKeys = true }
     val compilerEngine = CompilerEngine(
         storage = storage,
         boardRepository = boardRepo,
@@ -139,6 +154,21 @@ class ArdroidViewModel(application: Application) : AndroidViewModel(application)
     private val _isRunningPoc = MutableStateFlow(false)
     val isRunningPoc: StateFlow<Boolean> = _isRunningPoc.asStateFlow()
 
+    private val _isRunningOfflineSetup = MutableStateFlow(false)
+    val isRunningOfflineSetup: StateFlow<Boolean> = _isRunningOfflineSetup.asStateFlow()
+
+    private val _offlineSetupProgress = MutableStateFlow(0f)
+    val offlineSetupProgress: StateFlow<Float> = _offlineSetupProgress.asStateFlow()
+
+    private val _offlineSetupStatusText = MutableStateFlow("")
+    val offlineSetupStatusText: StateFlow<String> = _offlineSetupStatusText.asStateFlow()
+
+    private val _offlineSetupReport = MutableStateFlow<OfflineSetupReport?>(null)
+    val offlineSetupReport: StateFlow<OfflineSetupReport?> = _offlineSetupReport.asStateFlow()
+
+    private val _showOfflineSetupDialog = MutableStateFlow(false)
+    val showOfflineSetupDialog: StateFlow<Boolean> = _showOfflineSetupDialog.asStateFlow()
+
     private var buildJob: Job? = null
 
     init {
@@ -149,18 +179,103 @@ class ArdroidViewModel(application: Application) : AndroidViewModel(application)
             boardRepo.loadCachedIndexesAndInstalledBoards()
             libraryRepo.initialize()
             val curSettings = settingsRepo.settingsFlow.first()
-            toolchainManager.refreshToolchainInventory(
-                boardRepo.indexToolchainsFlow.value,
-                curSettings.customToolchainDir,
-                curSettings.verifiedToolchains,
-            )
-            refreshStorageSummary()
+            if (curSettings.lastOfflineReportJson.isNotBlank()) {
+                _offlineSetupReport.value = runCatching {
+                    jsonCodec.decodeFromString<OfflineSetupReport>(curSettings.lastOfflineReportJson)
+                }.getOrNull()
+            }
+
+            if (curSettings.offlineSetupVersionCode != BuildConfig.VERSION_CODE) {
+                executeOfflineSetup(
+                    customToolchainDir = curSettings.customToolchainDir,
+                    forceReextract = false,
+                    openDialog = true,
+                )
+            } else {
+                toolchainManager.refreshToolchainInventory(
+                    boardRepo.indexToolchainsFlow.value,
+                    curSettings.customToolchainDir,
+                    curSettings.verifiedToolchains,
+                )
+                refreshStorageSummary()
+            }
+
             val allProjects = projectManager.projectsFlow.first()
             val target = allProjects.firstOrNull { it.id == curSettings.lastProjectId } ?: allProjects.firstOrNull()
             if (target != null) {
                 openProject(target)
             }
         }
+    }
+
+    fun openOfflineSetupDialog() {
+        _showOfflineSetupDialog.value = true
+    }
+
+    fun dismissOfflineSetupDialog() {
+        if (!_isRunningOfflineSetup.value) {
+            _showOfflineSetupDialog.value = false
+        }
+    }
+
+    fun reRunOfflineSetup(forceReextract: Boolean = true) {
+        if (_isRunningOfflineSetup.value) return
+        viewModelScope.launch {
+            val curSettings = settingsRepo.settingsFlow.first()
+            executeOfflineSetup(
+                customToolchainDir = curSettings.customToolchainDir,
+                forceReextract = forceReextract,
+                openDialog = true,
+            )
+        }
+    }
+
+    private suspend fun executeOfflineSetup(
+        customToolchainDir: String,
+        forceReextract: Boolean,
+        openDialog: Boolean,
+    ) {
+        if (openDialog) _showOfflineSetupDialog.value = true
+        _isRunningOfflineSetup.value = true
+        _offlineSetupProgress.value = 0.02f
+        _offlineSetupStatusText.value = "Starting offline bundle verification..."
+        runCatching {
+            offlineBootstrapManager.runFirstLaunchSetup(
+                customToolchainDir = customToolchainDir,
+                forceReextract = forceReextract,
+            ) { pct, msg ->
+                _offlineSetupProgress.value = pct
+                _offlineSetupStatusText.value = msg
+            }
+        }.onSuccess { report ->
+            _offlineSetupReport.value = report
+            report.components.filter { it.smokeTestPassed }.forEach { comp ->
+                val tcId = when (comp.targetId) {
+                    "avr" -> if (comp.status == OfflineComponentStatus.VERIFIED_READY) "arduino:avr-gcc" else "ardroid:builtin-avrcc"
+                    "esp32", "esp32s2", "esp32s3" -> "esp32:xtensa-esp32-elf-gcc"
+                    "esp32c3", "esp32c6" -> "esp32:riscv32-esp-elf-gcc"
+                    "rp2040", "rp2350" -> if (comp.status == OfflineComponentStatus.VERIFIED_READY) "rp2040:arm-none-eabi-gcc" else "ardroid:builtin-avrcc"
+                    else -> null
+                }
+                if (tcId != null && comp.smokeTestSummary.isNotBlank()) {
+                    settingsRepo.recordVerifiedToolchainCompilation(tcId, comp.smokeTestSummary)
+                }
+            }
+            val encoded = runCatching { jsonCodec.encodeToString(report) }.getOrDefault("")
+            settingsRepo.recordOfflineSetupState(BuildConfig.VERSION_CODE, report.completedAtMs, encoded)
+
+            val updatedSettings = settingsRepo.settingsFlow.first()
+            toolchainManager.refreshToolchainInventory(
+                boardRepo.indexToolchainsFlow.value,
+                updatedSettings.customToolchainDir,
+                updatedSettings.verifiedToolchains,
+            )
+            refreshStorageSummary()
+        }.onFailure { err ->
+            _offlineSetupStatusText.value = "Offline setup error: ${err.message}"
+            _snackbarMessage.value = "Offline setup failed: ${err.message}"
+        }
+        _isRunningOfflineSetup.value = false
     }
 
     override fun onCleared() {

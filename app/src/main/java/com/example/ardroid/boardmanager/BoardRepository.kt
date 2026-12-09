@@ -403,12 +403,20 @@ class BoardRepository(
     }
 
     fun findEsp32PartitionCsv(board: BoardSpec, partitionsName: String = "default"): File? {
-        val platDir = findInstalledPlatformTxt(board.packageId)?.parentFile ?: return null
-        val partDir = File(platDir, "tools/partitions")
-        if (!partDir.isDirectory) return null
-        val exact = File(partDir, "$partitionsName.csv")
-        if (exact.isFile) return exact
-        return File(partDir, "default.csv").takeIf { it.isFile }
+        val platDir = findInstalledPlatformTxt(board.packageId)?.parentFile
+        if (platDir != null) {
+            val partDir = File(platDir, "tools/partitions")
+            if (partDir.isDirectory) {
+                File(partDir, "$partitionsName.csv").takeIf { it.isFile }?.let { return it }
+                File(partDir, "default.csv").takeIf { it.isFile }?.let { return it }
+            }
+        }
+        val offlineDir = storage.offlinePartitionsDir
+        if (offlineDir.isDirectory) {
+            File(offlineDir, "$partitionsName.csv").takeIf { it.isFile }?.let { return it }
+            File(offlineDir, "default.csv").takeIf { it.isFile }?.let { return it }
+        }
+        return null
     }
 
     fun findEsp32BootApp0(board: BoardSpec): File? {

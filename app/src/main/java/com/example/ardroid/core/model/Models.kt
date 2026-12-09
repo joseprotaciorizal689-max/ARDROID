@@ -222,3 +222,78 @@ data class StorageSummary(
     val totalIdeBytes: Long
         get() = projectsBytes + boardPackagesBytes + librariesBytes + toolchainsBytes + buildArtifactsBytes + cacheBytes
 }
+
+@Serializable
+enum class OfflineArchiveKind {
+    PARTITIONS,
+    SYSROOT,
+    BOARD_CORE,
+    CHIP_SDK_LIBS,
+    LIBRARIES,
+}
+
+@Serializable
+data class OfflineBundleArchive(
+    val id: String,
+    val kind: OfflineArchiveKind,
+    val displayName: String,
+    val assetPath: String,
+    val targetSubdir: String,
+    val sha256: String = "",
+    val requiredPaths: List<String> = emptyList(),
+    val packageId: String = "",
+    val packageName: String = "",
+    val maintainer: String = "",
+    val architecture: String = "",
+    val version: String = "",
+    val toolchainId: String = "",
+    val targetTriples: List<String> = emptyList(),
+    val optional: Boolean = true,
+)
+
+@Serializable
+data class OfflineBundleManifest(
+    val bundleVersion: String = "1.0.3-offline1",
+    val schemaVersion: Int = 1,
+    val description: String = "",
+    val archives: List<OfflineBundleArchive> = emptyList(),
+)
+
+@Serializable
+enum class OfflineComponentStatus(val displayLabel: String) {
+    VERIFIED_READY("Verified Ready"),
+    PARTIAL_MISSING_RESOURCES("Partial / Missing SDK"),
+    NOT_BUNDLED_IN_APK("Not Bundled in APK"),
+    INCOMPATIBLE("Incompatible ELF"),
+}
+
+@Serializable
+data class OfflineToolchainComponentReport(
+    val targetId: String,
+    val displayName: String,
+    val familyLabel: String,
+    val status: OfflineComponentStatus,
+    val compilerReady: Boolean,
+    val sysrootReady: Boolean,
+    val coreReady: Boolean,
+    val sdkLibsReady: Boolean,
+    val smokeTestPassed: Boolean,
+    val compilerPath: String = "",
+    val elfSummary: String = "",
+    val smokeTestSummary: String = "",
+    val detail: String = "",
+    val missingItems: List<String> = emptyList(),
+)
+
+@Serializable
+data class OfflineSetupReport(
+    val bundleVersion: String,
+    val versionCode: Int,
+    val completedAtMs: Long,
+    val setupDurationMs: Long,
+    val extractedArchivesCount: Int,
+    val strippedExecsCount: Int,
+    val partitionTablesReady: Boolean,
+    val totalWorkspaceBytes: Long,
+    val components: List<OfflineToolchainComponentReport>,
+)

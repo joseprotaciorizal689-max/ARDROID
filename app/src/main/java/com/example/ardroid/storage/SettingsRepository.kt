@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -30,6 +31,9 @@ data class IdeSettings(
     val lastProjectId: String = "",
     val customToolchainDir: String = "",
     val verifiedToolchains: Map<String, String> = emptyMap(),
+    val offlineSetupVersionCode: Int = 0,
+    val offlineSetupCompletedAt: Long = 0L,
+    val lastOfflineReportJson: String = "",
 )
 
 class SettingsRepository(private val context: Context) {
@@ -50,6 +54,9 @@ class SettingsRepository(private val context: Context) {
         val LAST_PROJECT_ID = stringPreferencesKey("last_project_id")
         val CUSTOM_TOOLCHAIN_DIR = stringPreferencesKey("custom_toolchain_dir")
         val VERIFIED_TOOLCHAINS_JSON = stringPreferencesKey("verified_toolchains_json")
+        val OFFLINE_SETUP_VERSION_CODE = intPreferencesKey("offline_setup_version_code")
+        val OFFLINE_SETUP_COMPLETED_AT = longPreferencesKey("offline_setup_completed_at")
+        val LAST_OFFLINE_REPORT_JSON = stringPreferencesKey("last_offline_report_json")
     }
 
     val settingsFlow: Flow<IdeSettings> = context.ardroidPrefs.data.map { prefs ->
@@ -71,6 +78,9 @@ class SettingsRepository(private val context: Context) {
             lastProjectId = prefs[Keys.LAST_PROJECT_ID] ?: "",
             customToolchainDir = prefs[Keys.CUSTOM_TOOLCHAIN_DIR] ?: "",
             verifiedToolchains = verifiedMap,
+            offlineSetupVersionCode = prefs[Keys.OFFLINE_SETUP_VERSION_CODE] ?: 0,
+            offlineSetupCompletedAt = prefs[Keys.OFFLINE_SETUP_COMPLETED_AT] ?: 0L,
+            lastOfflineReportJson = prefs[Keys.LAST_OFFLINE_REPORT_JSON] ?: "",
         )
     }
 
@@ -144,6 +154,22 @@ class SettingsRepository(private val context: Context) {
             if (current.remove(toolchainId) != null) {
                 prefs[Keys.VERIFIED_TOOLCHAINS_JSON] = json.encodeToString(current)
             }
+        }
+    }
+
+    suspend fun recordOfflineSetupState(versionCode: Int, completedAtMs: Long, reportJson: String) {
+        context.ardroidPrefs.edit { prefs ->
+            prefs[Keys.OFFLINE_SETUP_VERSION_CODE] = versionCode
+            prefs[Keys.OFFLINE_SETUP_COMPLETED_AT] = completedAtMs
+            prefs[Keys.LAST_OFFLINE_REPORT_JSON] = reportJson
+        }
+    }
+
+    suspend fun clearOfflineSetupState() {
+        context.ardroidPrefs.edit { prefs ->
+            prefs.remove(Keys.OFFLINE_SETUP_VERSION_CODE)
+            prefs.remove(Keys.OFFLINE_SETUP_COMPLETED_AT)
+            prefs.remove(Keys.LAST_OFFLINE_REPORT_JSON)
         }
     }
 }

@@ -47,6 +47,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.ardroid.core.model.OfflineComponentStatus
+import com.example.ardroid.core.model.OfflineSetupReport
 import com.example.ardroid.core.model.ToolchainInfo
 import com.example.ardroid.core.model.ToolchainStatus
 import com.example.ardroid.storage.WorkspaceStorageManager
@@ -60,12 +62,14 @@ fun ToolchainsScreen(
     toolchains: List<ToolchainInfo>,
     capabilityReport: EnvironmentCapabilityReport?,
     api36PocReport: Api36ExecutionPocReport?,
+    offlineSetupReport: OfflineSetupReport? = null,
     isRunningPoc: Boolean,
     isOnline: Boolean,
     taskProgress: Float?,
     taskStatus: String?,
     onReProbe: () -> Unit,
     onRunApi36Poc: () -> Unit,
+    onOpenOfflineSetup: () -> Unit = {},
     onInstallToolchain: (ToolchainInfo) -> Unit,
     onInstallSysroot: (ToolchainInfo) -> Unit = {},
     onRemoveToolchain: (String) -> Unit,
@@ -134,6 +138,42 @@ fun ToolchainsScreen(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                                 )
                             }
+                        }
+                    }
+                }
+            }
+
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Offline Distribution Bundle", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            val summaryText = if (offlineSetupReport != null) {
+                                val fullReady = offlineSetupReport.components.count { it.status == OfflineComponentStatus.VERIFIED_READY }
+                                val smokeOk = offlineSetupReport.components.count { it.smokeTestPassed }
+                                "${offlineSetupReport.bundleVersion} • Full GNU: $fullReady/8 • Smoke Verified: $smokeOk/8"
+                            } else {
+                                "Run automatic first-launch setup & ELF verification"
+                            }
+                            Text(
+                                summaryText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedButton(
+                            onClick = onOpenOfflineSetup,
+                            modifier = Modifier.testTag("open_offline_setup_button"),
+                        ) {
+                            Text("Inspect")
                         }
                     }
                 }

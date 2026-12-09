@@ -95,6 +95,9 @@ android {
       useLegacyPackaging = true
     }
   }
+  androidResources {
+    noCompress += listOf("xz", "gz", "bz2", "zip")
+  }
   testOptions { unitTests { isIncludeAndroidResources = true } }
   dependenciesInfo {
     includeInApk = false

@@ -151,6 +151,8 @@ class ToolchainManager(
             val sysrootTriples = when (tc.id) {
                 "esp32:xtensa-esp32-elf-gcc" -> listOf("xtensa-esp-elf", "xtensa-esp32s3-elf", "xtensa-esp32-elf")
                 "esp32:riscv32-esp-elf-gcc" -> listOf("riscv32-esp-elf")
+                "arduino:avr-gcc" -> listOf("avr")
+                "rp2040:arm-none-eabi-gcc" -> listOf("arm-none-eabi")
                 else -> emptyList()
             }
             val detectedSysroot = if (sysrootTriples.isNotEmpty()) {
@@ -329,16 +331,55 @@ class ToolchainManager(
 
             tc.id == "arduino:avr-gcc" && resolvedFile != null -> {
                 val toolDirs = buildToolSiblingDirs(resolvedFile, searchDirs)
-                if (findExecutableBinary("avr-objcopy", toolDirs) == null) missing.add("avr-objcopy")
-                if (findExecutableBinary("avr-ar", toolDirs) == null && findExecutableBinary("avr-gcc-ar", toolDirs) == null) {
+                val avrPkgDir = File(storage.packagesDir, "arduino_avr")
+                if (!avrPkgDir.walkTopDown().maxDepth(4).any { it.isFile && it.name == "platform.txt" }) {
+                    missing.add("arduino:avr board core")
+                }
+                if (findExecutableBinary("avr-objcopy", toolDirs) == null &&
+                    resolveCompanionInternalTool(resolvedFile, "objcopy", customDirs = toolDirs) == null
+                ) {
+                    missing.add("avr-objcopy")
+                }
+                if (findExecutableBinary("avr-ar", toolDirs) == null &&
+                    findExecutableBinary("avr-gcc-ar", toolDirs) == null &&
+                    resolveCompanionInternalTool(resolvedFile, "ar", customDirs = toolDirs) == null
+                ) {
                     missing.add("avr-ar")
+                }
+                if (isJniPackagedBinary(resolvedFile)) {
+                    if (resolveCompanionInternalTool(resolvedFile, "cc1plus", customDirs = toolDirs) == null) missing.add("cc1plus backend")
+                    if (resolveCompanionInternalTool(resolvedFile, "as", customDirs = toolDirs) == null) missing.add("avr assembler (as)")
+                    if (resolveCompanionInternalTool(resolvedFile, "ld", customDirs = toolDirs) == null) missing.add("avr linker (ld)")
+                    if (discoverTargetSysroot(resolvedFile, listOf("avr")) == null) {
+                        missing.add("avr-libc sysroot & CRT")
+                    }
                 }
             }
 
             tc.id == "rp2040:arm-none-eabi-gcc" && resolvedFile != null -> {
                 val toolDirs = buildToolSiblingDirs(resolvedFile, searchDirs)
-                if (findExecutableBinary("arm-none-eabi-objcopy", toolDirs) == null) {
+                val picoPkgDir = File(storage.packagesDir, "rp2040_rp2040")
+                if (!picoPkgDir.walkTopDown().maxDepth(4).any { it.isFile && it.name == "platform.txt" }) {
+                    missing.add("rp2040:rp2040 board core")
+                }
+                if (findExecutableBinary("arm-none-eabi-objcopy", toolDirs) == null &&
+                    resolveCompanionInternalTool(resolvedFile, "objcopy", customDirs = toolDirs) == null
+                ) {
                     missing.add("arm-none-eabi-objcopy")
+                }
+                if (findExecutableBinary("arm-none-eabi-ar", toolDirs) == null &&
+                    findExecutableBinary("arm-none-eabi-gcc-ar", toolDirs) == null &&
+                    resolveCompanionInternalTool(resolvedFile, "ar", customDirs = toolDirs) == null
+                ) {
+                    missing.add("arm-none-eabi-ar")
+                }
+                if (isJniPackagedBinary(resolvedFile)) {
+                    if (resolveCompanionInternalTool(resolvedFile, "cc1plus", customDirs = toolDirs) == null) missing.add("cc1plus backend")
+                    if (resolveCompanionInternalTool(resolvedFile, "as", customDirs = toolDirs) == null) missing.add("arm assembler (as)")
+                    if (resolveCompanionInternalTool(resolvedFile, "ld", customDirs = toolDirs) == null) missing.add("arm linker (ld)")
+                    if (discoverTargetSysroot(resolvedFile, listOf("arm-none-eabi")) == null) {
+                        missing.add("arm-none-eabi newlib sysroot & CRT")
+                    }
                 }
             }
         }

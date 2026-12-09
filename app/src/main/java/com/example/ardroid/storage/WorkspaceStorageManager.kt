@@ -24,6 +24,7 @@ class WorkspaceStorageManager(private val context: Context) {
     val toolchainsDir: File get() = File(rootDir, "toolchains").apply { mkdirs() }
     val buildsDir: File get() = File(rootDir, "builds").apply { mkdirs() }
     val indexesDir: File get() = File(rootDir, "indexes").apply { mkdirs() }
+    val offlinePartitionsDir: File get() = File(rootDir, "offline_partitions").apply { mkdirs() }
     val tempCacheDir: File get() = File(context.cacheDir, "ardroid_temp").apply { mkdirs() }
 
     fun isOnline(): Boolean {

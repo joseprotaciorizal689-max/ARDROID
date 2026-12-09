@@ -149,7 +149,7 @@ jobs:
           echo "ARDROID_VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
           echo "Building versionCode=$VERSION_CODE versionName=$VERSION_NAME"
 
-      - name: Bundle published Bionic ESP32 jniLibs (if available)
+      - name: Bundle published Bionic jniLibs & Offline SDK Assets (if available)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -158,10 +158,15 @@ jobs:
           BIONIC_TAG="$(gh release list --limit 20 --json tagName -q '.[] | select(.tagName | startswith("bionic-esp32-")) | .tagName' | head -n 1 || true)"
           echo "Resolved Bionic toolchain release tag: ${BIONIC_TAG:-<none>}"
           BUNDLED_ESP32="false"
+          BUNDLED_ALL_OFFLINE="false"
           if [ -n "$BIONIC_TAG" ]; then
             TMP_JNI="/tmp/ci-bionic-jnilibs"
-            mkdir -p "$TMP_JNI" app/src/main/jniLibs/arm64-v8a
-            for archive in ardroid-xtensa-esp-elf-jnilibs-arm64.tar.xz ardroid-riscv32-esp-elf-jnilibs-arm64.tar.xz; do
+            mkdir -p "$TMP_JNI" app/src/main/jniLibs/arm64-v8a app/src/main/assets/ardroid_offline
+            for archive in \
+              ardroid-xtensa-esp-elf-jnilibs-arm64.tar.xz \
+              ardroid-riscv32-esp-elf-jnilibs-arm64.tar.xz \
+              ardroid-avr-jnilibs-arm64.tar.xz \
+              ardroid-arm-none-eabi-jnilibs-arm64.tar.xz; do
               if gh release download "$BIONIC_TAG" -p "$archive" -D "$TMP_JNI" --clobber 2>/dev/null; then
                 tar -xJf "$TMP_JNI/$archive" -C "$TMP_JNI"
               fi
@@ -181,13 +186,35 @@ jobs:
               done
               if [ -f "app/src/main/jniLibs/arm64-v8a/libxtensa_esp_elf_gpp.so" ]; then
                 BUNDLED_ESP32="true"
-                ls -lh app/src/main/jniLibs/arm64-v8a/
               fi
+              ls -lh app/src/main/jniLibs/arm64-v8a/
             fi
+
+            for offline_asset in \
+              offline_bundle_manifest.json \
+              ardroid-avr-sysroot.tar.xz \
+              ardroid-arm-none-eabi-sysroot.tar.xz \
+              ardroid-xtensa-esp-elf-sysroot.tar.xz \
+              ardroid-riscv32-esp-elf-sysroot.tar.xz \
+              arduino-avr-core.tar.xz \
+              rp2040-core.tar.xz \
+              esp32-core.tar.xz \
+              esp32-libs.tar.xz \
+              esp32s2-libs.tar.xz \
+              esp32s3-libs.tar.xz \
+              esp32c3-libs.tar.xz \
+              esp32c6-libs.tar.xz; do
+              gh release download "$BIONIC_TAG" -p "$offline_asset" -D app/src/main/assets/ardroid_offline --clobber 2>/dev/null || true
+            done
+            if [ -f "app/src/main/assets/ardroid_offline/esp32-core.tar.xz" ] && [ -f "app/src/main/jniLibs/arm64-v8a/libavr_gpp.so" ]; then
+              BUNDLED_ALL_OFFLINE="true"
+            fi
+            ls -lh app/src/main/assets/ardroid_offline/
           else
-            echo "::warning::No bionic-esp32-* GitHub Release found yet. Run 'Build ESP32 Bionic Toolchain (Android ARM64)' workflow to bundle ESP32 compilers into APK jniLibs."
+            echo "::warning::No bionic-esp32-* GitHub Release found yet. Run 'Build ESP32 Bionic Toolchain (Android ARM64)' workflow to bundle all offline compilers & SDKs into the APK."
           fi
           echo "ESP32_BIONIC_JNILIBS_BUNDLED=$BUNDLED_ESP32" >> "$GITHUB_ENV"
+          echo "ALL_OFFLINE_SDK_BUNDLED=$BUNDLED_ALL_OFFLINE" >> "$GITHUB_ENV"
 
       - name: Build Debug APK
         id: build
@@ -261,14 +288,17 @@ jobs:
             fi
           fi
 
+          APK_SIZE_BYTES="$(stat -c%s "$APK")"
           {
             echo "## ARDROID Debug APK Verified"
             echo "- Package ID: \`$APP_ID\`"
             echo "- versionCode: \`$ARDROID_VERSION_CODE\`"
             echo "- versionName: \`$ARDROID_VERSION_NAME\`"
+            echo "- APK Size (bytes): \`$APK_SIZE_BYTES\`"
             echo "- Keystore Source: \`$DEBUG_KEYSTORE_SOURCE\`"
             echo "- Signing Cert SHA-256: \`$DEBUG_CERT_SHA256_HEX\`"
             echo "- ESP32 Bionic jniLibs Bundled: \`${ESP32_BIONIC_JNILIBS_BUNDLED:-false}\`"
+            echo "- Full Offline SDK/Cores Bundled: \`${ALL_OFFLINE_SDK_BUNDLED:-false}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report build failure tail to summary
