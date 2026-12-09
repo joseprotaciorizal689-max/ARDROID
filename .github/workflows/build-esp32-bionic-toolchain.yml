@@ -96,7 +96,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ github.event_name }}" = "workflow_call" ]; then
             [ "$INPUT_PUBLISH" = "false" ] && PUBLISH_FLAG="false"
           fi
-          CFG_HASH="$(sha256sum .github/workflows/build-esp32-bionic-toolchain.yml app/src/main/assets/ardroid_offline/offline_bundle_manifest.json | sha256sum | cut -c1-10)"
+          CFG_HASH="$(sha256sum .github/workflows/build-esp32-bionic-toolchain.yml app/src/main/assets/ardroid_offline/offline_bundle_manifest.json scripts/toolchain/setup_ndk_host_wrappers.sh | sha256sum | cut -c1-10)"
           SAFE_TAG="$(printf '%s' "$ESP_TAG" | tr '/: ' '---')"
           RELEASE_TAG="bionic-toolchain-${SAFE_TAG}-api${API_LEVEL}-${CFG_HASH}"
 
@@ -215,47 +215,8 @@ jobs:
           CTNG_TARGET: ${{ matrix.ctng_target }}
         run: |
           mkdir -p /tmp/ndk-ctng-host/bin /tmp/ctng-build /tmp/ctng-tarballs
-          cat > /tmp/ndk-ctng-host/bin/aarch64-linux-android-gcc <<EOF
-          #!/usr/bin/env bash
-          ARGS=()
-          IS_SHARED=0
-          for a in "\$@"; do
-            if [ "\$a" = "-shared" ] || [ "\$a" = "-r" ]; then
-              IS_SHARED=1
-            fi
-          done
-          for a in "\$@"; do
-            if [ "\$IS_SHARED" -eq 1 ] && [ "\$a" = "-pie" ]; then
-              continue
-            fi
-            ARGS+=("\$a")
-          done
-          exec "${NDK_TOOLCHAIN}/aarch64-linux-android${API}-clang" "\${ARGS[@]}"
-          EOF
-          cat > /tmp/ndk-ctng-host/bin/aarch64-linux-android-g++ <<EOF
-          #!/usr/bin/env bash
-          ARGS=()
-          IS_SHARED=0
-          for a in "\$@"; do
-            if [ "\$a" = "-shared" ] || [ "\$a" = "-r" ]; then
-              IS_SHARED=1
-            fi
-          done
-          for a in "\$@"; do
-            if [ "\$IS_SHARED" -eq 1 ] && [ "\$a" = "-pie" ]; then
-              continue
-            fi
-            ARGS+=("\$a")
-          done
-          exec "${NDK_TOOLCHAIN}/aarch64-linux-android${API}-clang++" "\${ARGS[@]}"
-          EOF
-          chmod +x /tmp/ndk-ctng-host/bin/aarch64-linux-android-gcc /tmp/ndk-ctng-host/bin/aarch64-linux-android-g++
-          ln -sf /tmp/ndk-ctng-host/bin/aarch64-linux-android-gcc /tmp/ndk-ctng-host/bin/aarch64-linux-android-cc
-          ln -sf /tmp/ndk-ctng-host/bin/aarch64-linux-android-g++ /tmp/ndk-ctng-host/bin/aarch64-linux-android-c++
-          for tool in ar ranlib nm objcopy objdump readelf strip strings; do
-            ln -sf "${NDK_TOOLCHAIN}/llvm-${tool}" "/tmp/ndk-ctng-host/bin/aarch64-linux-android-${tool}"
-          done
-          ln -sf "${NDK_TOOLCHAIN}/ld.lld" /tmp/ndk-ctng-host/bin/aarch64-linux-android-ld
+          bash "$GITHUB_WORKSPACE/scripts/toolchain/setup_ndk_host_wrappers.sh" \
+            "$NDK_TOOLCHAIN" "$API" "/tmp/ndk-ctng-host/bin"
 
           cd /tmp/ctng-build
           /tmp/ctng/ct-ng "$CTNG_TARGET"
@@ -277,6 +238,8 @@ jobs:
           export PATH="/tmp/ndk-ctng-host/bin:${NDK_TOOLCHAIN}:${PATH}"
           export CC_FOR_HOST="/tmp/ndk-ctng-host/bin/aarch64-linux-android-gcc"
           export CXX_FOR_HOST="/tmp/ndk-ctng-host/bin/aarch64-linux-android-g++"
+          export AS_FOR_HOST="/tmp/ndk-ctng-host/bin/aarch64-linux-android-as"
+          export LD_FOR_HOST="/tmp/ndk-ctng-host/bin/aarch64-linux-android-ld"
           export AR_FOR_HOST="${NDK_TOOLCHAIN}/llvm-ar"
           export RANLIB_FOR_HOST="${NDK_TOOLCHAIN}/llvm-ranlib"
           export STRIP_FOR_HOST="${NDK_TOOLCHAIN}/llvm-strip"
@@ -474,47 +437,8 @@ jobs:
           TRIPLE: ${{ matrix.triple }}
         run: |
           mkdir -p /tmp/ndk-ctng-host/bin /tmp/ctng-build /tmp/ctng-tarballs
-          cat > /tmp/ndk-ctng-host/bin/aarch64-linux-android-gcc <<EOF
-          #!/usr/bin/env bash
-          ARGS=()
-          IS_SHARED=0
-          for a in "\$@"; do
-            if [ "\$a" = "-shared" ] || [ "\$a" = "-r" ]; then
-              IS_SHARED=1
-            fi
-          done
-          for a in "\$@"; do
-            if [ "\$IS_SHARED" -eq 1 ] && [ "\$a" = "-pie" ]; then
-              continue
-            fi
-            ARGS+=("\$a")
-          done
-          exec "${NDK_TOOLCHAIN}/aarch64-linux-android${API}-clang" "\${ARGS[@]}"
-          EOF
-          cat > /tmp/ndk-ctng-host/bin/aarch64-linux-android-g++ <<EOF
-          #!/usr/bin/env bash
-          ARGS=()
-          IS_SHARED=0
-          for a in "\$@"; do
-            if [ "\$a" = "-shared" ] || [ "\$a" = "-r" ]; then
-              IS_SHARED=1
-            fi
-          done
-          for a in "\$@"; do
-            if [ "\$IS_SHARED" -eq 1 ] && [ "\$a" = "-pie" ]; then
-              continue
-            fi
-            ARGS+=("\$a")
-          done
-          exec "${NDK_TOOLCHAIN}/aarch64-linux-android${API}-clang++" "\${ARGS[@]}"
-          EOF
-          chmod +x /tmp/ndk-ctng-host/bin/aarch64-linux-android-gcc /tmp/ndk-ctng-host/bin/aarch64-linux-android-g++
-          ln -sf /tmp/ndk-ctng-host/bin/aarch64-linux-android-gcc /tmp/ndk-ctng-host/bin/aarch64-linux-android-cc
-          ln -sf /tmp/ndk-ctng-host/bin/aarch64-linux-android-g++ /tmp/ndk-ctng-host/bin/aarch64-linux-android-c++
-          for tool in ar ranlib nm objcopy objdump readelf strip strings; do
-            ln -sf "${NDK_TOOLCHAIN}/llvm-${tool}" "/tmp/ndk-ctng-host/bin/aarch64-linux-android-${tool}"
-          done
-          ln -sf "${NDK_TOOLCHAIN}/ld.lld" /tmp/ndk-ctng-host/bin/aarch64-linux-android-ld
+          bash "$GITHUB_WORKSPACE/scripts/toolchain/setup_ndk_host_wrappers.sh" \
+            "$NDK_TOOLCHAIN" "$API" "/tmp/ndk-ctng-host/bin"
 
           cd /tmp/ctng-build
           /tmp/ctng/ct-ng "$CTNG_SAMPLE"
@@ -536,6 +460,8 @@ jobs:
           export PATH="/tmp/ndk-ctng-host/bin:${NDK_TOOLCHAIN}:${PATH}"
           export CC_FOR_HOST="/tmp/ndk-ctng-host/bin/aarch64-linux-android-gcc"
           export CXX_FOR_HOST="/tmp/ndk-ctng-host/bin/aarch64-linux-android-g++"
+          export AS_FOR_HOST="/tmp/ndk-ctng-host/bin/aarch64-linux-android-as"
+          export LD_FOR_HOST="/tmp/ndk-ctng-host/bin/aarch64-linux-android-ld"
           export AR_FOR_HOST="${NDK_TOOLCHAIN}/llvm-ar"
           export RANLIB_FOR_HOST="${NDK_TOOLCHAIN}/llvm-ranlib"
           export STRIP_FOR_HOST="${NDK_TOOLCHAIN}/llvm-strip"
@@ -654,8 +580,11 @@ jobs:
             done
           }
 
-          curl -fsSL https://downloads.arduino.cc/cores/avr-1.8.6.tar.bz2 -o avr.tar.bz2
-          mkdir -p avr_core && tar -xjf avr.tar.bz2 -C avr_core --strip-components=1
+          curl -fsSL https://downloads.arduino.cc/packages/package_index.json -o avr_index.json
+          AVR_URL="$(python3 -c "import json; d=json.load(open('avr_index.json')); plats=[p for pkg in d['packages'] if pkg['name']=='arduino' for p in pkg['platforms'] if p.get('architecture')=='avr']; m=[p for p in plats if p.get('version')=='1.8.6'] or plats; print(m[0]['url'])")"
+          curl -fsSL "$AVR_URL" -o avr.pkg
+          mkdir -p avr_core
+          if file avr.pkg | grep -qi zip; then unzip -q avr.pkg -d avr_core_raw && AVR_SUB="$(find avr_core_raw -maxdepth 2 -type f -name platform.txt | head -n 1 | xargs -r dirname)" && cp -a "$AVR_SUB"/. avr_core/; else tar -xf avr.pkg -C avr_core --strip-components=1; fi
           [ -f avr_core/platform.txt ] && [ -f avr_core/boards.txt ]
           strip_exec_elf avr_core
           tar -cJf /tmp/offline-sdk/out/arduino-avr-core.tar.xz -C avr_core .
@@ -672,7 +601,7 @@ jobs:
 
           curl -fsSL https://espressif.github.io/arduino-esp32/package_esp32_index.json -o esp_index.json
           python3 - <<'PY'
-          import json, pathlib, subprocess
+          import json, pathlib, subprocess, zipfile
           idx = json.load(open("esp_index.json"))
           pkg = idx["packages"][0]
           plat = pkg["platforms"][0]
@@ -685,11 +614,14 @@ jobs:
                       if tool["name"] == tname and tool["version"] == dep["version"]:
                           sys = tool["systems"][0]
                           url = sys["url"]
-                          fname = f"{tname}.tar.xz"
+                          fname = f"{tname}.pkg"
                           subprocess.check_call(["curl", "-fsSL", url, "-o", fname])
                           out_dir = pathlib.Path(f"sdk_{tname}")
                           out_dir.mkdir(exist_ok=True)
-                          subprocess.check_call(["tar", "-xf", fname, "-C", str(out_dir)])
+                          if zipfile.is_zipfile(fname):
+                              subprocess.check_call(["unzip", "-q", fname, "-d", str(out_dir)])
+                          else:
+                              subprocess.check_call(["tar", "-xf", fname, "-C", str(out_dir)])
                           break
           PY
           ESP_SUB="$(find esp32_core_raw -mindepth 1 -maxdepth 2 -type f -name platform.txt | head -n 1 | xargs -r dirname)"

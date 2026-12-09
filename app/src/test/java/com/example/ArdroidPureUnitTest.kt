@@ -1240,4 +1240,37 @@ class ArdroidPureUnitTest {
         assertTrue(apkWf.contains("Missing DEBUG_KEYSTORE_BASE64 secret"))
         assertTrue(toolchainWf.contains("workflow_call:"))
     }
+
+    @Test
+    fun `ci canadian cross workflows provide clang integrated assembler wrapper for all architectures`() {
+        val rootDir = File("..").let { if (File(it, ".github/workflows").isDirectory) it else File(".") }
+        val wrapperScript = File(rootDir, "scripts/toolchain/setup_ndk_host_wrappers.sh")
+        assertTrue("Expected NDK host wrapper script at ${wrapperScript.absolutePath}", wrapperScript.isFile)
+        val scriptText = wrapperScript.readText()
+
+        assertTrue(scriptText.contains("aarch64-linux-android-as"))
+        assertTrue(scriptText.contains("\"-c\" \"-x\" \"assembler\""))
+        assertTrue(scriptText.contains("must NOT point to llvm-as"))
+        assertTrue(scriptText.contains("PREFLIGHT PASSED"))
+
+        val toolchainWf = File(rootDir, ".github/workflows/build-esp32-bionic-toolchain.yml").readText()
+        val apkWf = File(rootDir, ".github/workflows/build-apk.yml").readText()
+
+        val wrapperInvocations = Regex("""setup_ndk_host_wrappers\.sh""").findAll(toolchainWf).count()
+        assertTrue(
+            "Both build-esp-bionic-toolchain and build-avr-arm-bionic-toolchain must invoke setup_ndk_host_wrappers.sh",
+            wrapperInvocations >= 3 // CFG_HASH + 2 build jobs
+        )
+        val asExports = Regex("""AS_FOR_HOST="/tmp/ndk-ctng-host/bin/aarch64-linux-android-as"""").findAll(toolchainWf).count()
+        assertEquals("Both Canadian-cross jobs must export AS_FOR_HOST", 2, asExports)
+        val ldExports = Regex("""LD_FOR_HOST="/tmp/ndk-ctng-host/bin/aarch64-linux-android-ld"""").findAll(toolchainWf).count()
+        assertEquals("Both Canadian-cross jobs must export LD_FOR_HOST", 2, ldExports)
+
+        val cfgHashRegex = Regex("""CFG_HASH="\$\(sha256sum ([^|]+) \| sha256sum""")
+        val toolchainCfgInputs = cfgHashRegex.find(toolchainWf)?.groupValues?.get(1)?.trim()
+        val apkCfgInputs = cfgHashRegex.find(apkWf)?.groupValues?.get(1)?.trim()
+        assertNotNull("Toolchain workflow CFG_HASH missing", toolchainCfgInputs)
+        assertNotNull("APK workflow CFG_HASH missing", apkCfgInputs)
+        assertEquals("Both workflows must hash identical files for deterministic toolchain tag", toolchainCfgInputs, apkCfgInputs)
+    }
 }

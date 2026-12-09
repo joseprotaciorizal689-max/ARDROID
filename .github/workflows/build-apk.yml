@@ -62,7 +62,7 @@ jobs:
           if [ -n "$INPUT_TOOLCHAIN_TAG" ]; then
             TOOLCHAIN_TAG="$INPUT_TOOLCHAIN_TAG"
           else
-            CFG_HASH="$(sha256sum .github/workflows/build-esp32-bionic-toolchain.yml app/src/main/assets/ardroid_offline/offline_bundle_manifest.json | sha256sum | cut -c1-10)"
+            CFG_HASH="$(sha256sum .github/workflows/build-esp32-bionic-toolchain.yml app/src/main/assets/ardroid_offline/offline_bundle_manifest.json scripts/toolchain/setup_ndk_host_wrappers.sh | sha256sum | cut -c1-10)"
             TOOLCHAIN_TAG="bionic-toolchain-${ESP_TAG}-api${API_LEVEL}-${CFG_HASH}"
           fi
 

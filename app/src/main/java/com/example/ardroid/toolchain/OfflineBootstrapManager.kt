@@ -648,8 +648,6 @@ class OfflineBootstrapManager(
 
         const val ARCHIVE_SHA256_MARKER = ".ardroid_archive_sha256"
 
-        const val ARCHIVE_SHA256_MARKER = ".ardroid_archive_sha256"
-
         fun parseManifest(rawJson: String): OfflineBundleManifest =
             jsonCodec.decodeFromString(rawJson)
 
@@ -662,24 +660,6 @@ class OfflineBootstrapManager(
                     sub.isDirectory && File(sub, rel).exists()
                 }
             }
-        }
-
-        fun recordExtractedArchiveSha256(destDir: File, sha256: String) {
-            if (sha256.isBlank()) return
-            destDir.mkdirs()
-            File(destDir, ARCHIVE_SHA256_MARKER).writeText(sha256.trim().lowercase() + "\n")
-        }
-
-        fun shouldSkipArchiveExtraction(
-            destDir: File,
-            requiredPaths: List<String>,
-            expectedSha256: String,
-        ): Boolean {
-            if (!areRequiredPathsPresent(destDir, requiredPaths)) return false
-            if (expectedSha256.isBlank()) return true
-            val marker = File(destDir, ARCHIVE_SHA256_MARKER)
-            if (!marker.isFile) return false
-            return marker.readText().trim().equals(expectedSha256.trim(), ignoreCase = true)
         }
 
         fun recordExtractedArchiveSha256(destDir: File, sha256: String) {
